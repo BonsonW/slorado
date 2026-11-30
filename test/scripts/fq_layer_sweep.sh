@@ -6,10 +6,10 @@
 
 # ---- settings ----
 MODEL=models/dna_r10.4.1_e8.2_400bps_sup@v5.2.0
-READS=/data/bonwon/PGXXXX230339_reads_chr22.blow5
+READS=/home/hasindu/scratch/hg2_prom_lsk114_5khz/chr22/PGXXXX230339_reads_chr22.blow5
 REF=/genome/hg38noAlt.idx
-OUT=/data/bonwon/fq_layer_sweep_chr22_230339
-N_GPUS=1
+OUT=/data/bonwon/dev/fq_layer_sweep_chr22_230339
+N_GPUS=4
 # ------------------
 
 set -e
