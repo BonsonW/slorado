@@ -1,5 +1,4 @@
 #include "TxModel.h"
-#include "fake_quant.h"
 
 #include <ATen/Functions.h>
 #include <ATen/TensorIndexing.h>
@@ -18,54 +17,47 @@
 #include <cstdio>
 #include <fnmatch.h>
 #include <map>
-#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using namespace torch::nn;
 using Slice = torch::indexing::Slice;
 
-// Fake (simulated) post-training dynamic quantisation of linear layer inputs and weights.
+// Real post-training dynamic quantisation of linear layers: the selected layers run as low-precision GEMMs on the
+// tensor cores (real_quant.cu: a CUDA quantiser and NVIDIA CUTLASS GEMMs; CUDA builds,
+// this machine's RTX 5060 / GPU 0 only). Activations and weights are both quantised, along the reduction dim; fp32 accumulation, fp16 output.
+// Activations and weights must be fp16 and the reduction dim a multiple of 128.
 // Configured by env vars, read once:
-//   FQ_FORMAT  none (default) | int8 | int4 | fp8_e4m3 | fp8_e5m2 |
-//              mxint8 | mxfp8_e4m3 | mxfp8_e5m2 | mxfp6_e2m3 | mxfp6_e3m2 | mxfp4
+//   FQ_FORMAT  none (default) | fp8_e4m3 | fp8_e5m2 | mxfp8_e4m3 | mxfp8_e5m2 | mxfp4
 //   FQ_LAYERS  comma-separated glob patterns matched against layer names (default "*"), e.g. "tx*.up_proj".
 //              Layer names (same as the timing breakdown): tx<i>.qkv_proj, tx<i>.up_proj, tx<i>.down_proj
 //              (i = 0..depth-1). out_proj, the linear upsample and the CRF layer are never quantised.
-//   FQ_TARGET  wa (default) | w | a  -- quantise weights and/or activations
-//   FQ_GRAN    row (default) | tensor | g<N>  -- scale granularity, e.g. g128
+//   FQ_GRAN    row (default) | tensor  -- fp8 scale granularity
 //   FQ_GRAN_W, FQ_GRAN_A  same values, override FQ_GRAN for weights / activations only
-// int/fp8 formats use one absmax scale per row (per-token for activations, per-output-channel for
-// weights), per tensor (dynamic, so activation scales depend on the whole batch), or per group of N
-// along the reduction dim. MX formats follow OCP MX v1.0: blocks of 32 along the reduction dim, shared
-// E8M0 scale; "tensor" adds a per-tensor fp32 scale on top, g<N> is not allowed.
+// fp8 formats use one absmax scale per row (per-token for activations, per-output-channel for weights) or per
+// tensor (dynamic, so activation scales depend on the whole batch). MX formats follow OCP MX v1.0: blocks of 32
+// along the reduction dim with a shared E8M0 scale, and FQ_GRAN must be row.
+// The quantisation is the same arithmetic as fake_quant.h on the fake_quant branch.
 struct fq_cfg_t {
     std::string format = "none";
     std::vector<std::string> layers{"*"};
-    bool w = true, a = true;
-    int64_t gran_w = 0, gran_a = 0;  // 0 per row, -1 per tensor, N > 0 per group of N
+    int64_t gran_w = 0, gran_a = 0;  // 0 per row, -1 per tensor
 };
 
-// Parses an FQ_GRAN value (row | tensor | g<N>) into 0 / -1 / N, exiting on a bad value.
+// Parses an FQ_GRAN value (row | tensor) into 0 / -1, exiting on a bad value.
 static int64_t fq_parse_gran(const char *var, const char *g, const std::string &format) {
     if (!g || strcmp(g, "row") == 0) return 0;
-    int64_t gran = 0;
-    char *end = nullptr;
-    if (strcmp(g, "tensor") == 0) gran = -1;
-    else if (g[0] == 'g') gran = strtol(g + 1, &end, 10);
-    if (gran == 0 || (end && (*end || gran < 0)) || (gran > 0 && format.rfind("mx", 0) == 0)) {
-        ERROR("bad %s '%s' for format '%s' (row | tensor | g<N>, g<N> not for MX formats)", var, g, format.c_str());
-        exit(EXIT_FAILURE);
-    }
-    return gran;
+    if (strcmp(g, "tensor") == 0 && format.rfind("mx", 0) != 0) return -1;
+    ERROR("bad %s '%s' for format '%s' (row | tensor, only row for MX formats)", var, g, format.c_str());
+    exit(EXIT_FAILURE);
 }
 
 static const fq_cfg_t &fq_cfg() {
     static const fq_cfg_t cfg = [] {
-        static const char *formats[] = {"none", "int8", "int4", "fp8_e4m3", "fp8_e5m2", "mxint8",
-                                        "mxfp8_e4m3", "mxfp8_e5m2", "mxfp6_e2m3", "mxfp6_e3m2", "mxfp4"};
+        static const char *formats[] = {"none", "fp8_e4m3", "fp8_e5m2", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4"};
         fq_cfg_t c;
-        const char *f = getenv("FQ_FORMAT"), *l = getenv("FQ_LAYERS"), *t = getenv("FQ_TARGET"), *g = getenv("FQ_GRAN");
+        const char *f = getenv("FQ_FORMAT"), *l = getenv("FQ_LAYERS"), *g = getenv("FQ_GRAN");
         if (f) c.format = f;
         if (l) {
             c.layers.clear();
@@ -74,87 +66,114 @@ static const fq_cfg_t &fq_cfg() {
                 if (!strchr(p, ',')) break;
             }
         }
-        if (t) { c.w = strchr(t, 'w'); c.a = strchr(t, 'a'); }
         if (std::find(std::begin(formats), std::end(formats), c.format) == std::end(formats)) {
             ERROR("unknown FQ_FORMAT '%s'", c.format.c_str());
             exit(EXIT_FAILURE);
         }
+#ifndef HAVE_CUDA
+        if (c.format != "none") {
+            ERROR("FQ_FORMAT=%s needs a CUDA build", c.format.c_str());
+            exit(EXIT_FAILURE);
+        }
+#endif
         const char *gw = getenv("FQ_GRAN_W"), *ga = getenv("FQ_GRAN_A");
         if (!gw) gw = g;
         if (!ga) ga = g;
         c.gran_w = fq_parse_gran(getenv("FQ_GRAN_W") ? "FQ_GRAN_W" : "FQ_GRAN", gw, c.format);
         c.gran_a = fq_parse_gran(getenv("FQ_GRAN_A") ? "FQ_GRAN_A" : "FQ_GRAN", ga, c.format);
-        if (c.format != "none") INFO("fake quant: format=%s layers=%s target=%s gran_w=%s gran_a=%s", c.format.c_str(), l ? l : "*", t ? t : "wa", gw ? gw : "row", ga ? ga : "row");
+        if (c.format != "none") INFO("real quant: format=%s layers=%s gran_w=%s gran_a=%s", c.format.c_str(), l ? l : "*", gw ? gw : "row", ga ? ga : "row");
         return c;
     }();
     return cfg;
 }
 
-// Calibration dump for GPTQ / SmoothQuant: FQ_CALIB=<dir> accumulates, for the input of every linear layer
-// that goes through fq(), H = X^T X (fp32 per batch, summed in fp64), the per-channel absmax and the number of
-// rows (tokens) of X, where X is the input flattened to [tokens, in_features]. Taken before any fake quant, so
-// run it with FQ_FORMAT unset to get fp16 statistics. Written at exit to <dir>/<layer>.H.f64 (in x in, row
-// major), <dir>/<layer>.amax.f32 (in) and one line "<layer> <in> <tokens>" per layer in <dir>/index.tsv.
-// The last GPU batch may be padded with zero chunks: they add rows to the token count but nothing to H/amax.
-struct fq_calib_t {
-    at::Tensor H, amax;  // CPU, fp64 / fp32
-    int64_t n = 0;
+static bool fq_selected(const std::string &name) {
+    for (const auto &pat : fq_cfg().layers)
+        if (fnmatch(pat.c_str(), name.c_str(), 0) == 0) return true;
+    return false;
+}
+
+#ifdef HAVE_CUDA
+// Real quantisation: quantisation and GEMM are in real_quant.cu.
+extern "C" int64_t element_bytes(const char *format, int64_t rows, int64_t K);
+extern "C" int64_t scale_bytes(const char *format, int64_t rows, int64_t K);
+extern "C" int quantise(const char *format, const void *x, const float *row_scale, int64_t rows, int64_t K,
+                        void *elements, void *scales);
+extern "C" int gemm(const char *format, const void *A, const void *B, const void *scale_a, const void *scale_b,
+                    const float *row_scale_a, const float *row_scale_b, const float *bias, void *d, int d_fp16,
+                    int64_t M, int64_t N, int64_t K);
+
+// A tensor quantised by quantise: its elements and scales. The scales are the MX block scales (bytes, in the
+// layout gemm reads) or, for fp8, the fp32 scale of each row [rows, 1].
+struct quant_tensor_t {
+    at::Tensor elements, scales;
 };
-static std::mutex fq_calib_mtx;
-static std::map<std::string, fq_calib_t> *fq_calib_acc = nullptr;
 
-static const char *fq_calib_dir() {
-    static const char *d = getenv("FQ_CALIB");
-    return d;
+// fp16 x2 [rows, K] quantised in format f; row_scale is the fp8 scale of each row (undefined for MX formats)
+static quant_tensor_t quantise_tensor(const at::Tensor &x2, const at::Tensor &row_scale, const std::string &f) {
+    const int64_t rows = x2.size(0), K = x2.size(1);
+    const auto bytes = x2.options().dtype(at::kByte);
+    quant_tensor_t q;
+    q.elements = at::empty({element_bytes(f.c_str(), rows, K)}, bytes);
+    q.scales = row_scale.defined() ? row_scale : at::empty({scale_bytes(f.c_str(), rows, K)}, bytes);
+    const int err = quantise(f.c_str(), x2.data_ptr(), row_scale.defined() ? row_scale.data_ptr<float>() : nullptr,
+                             rows, K, q.elements.data_ptr(), row_scale.defined() ? nullptr : q.scales.data_ptr());
+    TORCH_CHECK(err == 0, "real quant quantisation failed (error ", err, ")");
+    return q;
 }
 
-static void fq_calib_write() {
-    const std::string dir = fq_calib_dir();
-    FILE *idx = fopen((dir + "/index.tsv").c_str(), "w");
-    if (!idx) { ERROR("cannot write %s/index.tsv", dir.c_str()); return; }
-    for (const auto &kv : *fq_calib_acc) {
-        const auto &c = kv.second;
-        const auto H = c.H.contiguous(), amax = c.amax.contiguous();
-        for (const auto &f : {std::make_pair(std::string(".H.f64"), H), std::make_pair(std::string(".amax.f32"), amax)}) {
-            FILE *fp = fopen((dir + "/" + kv.first + f.first).c_str(), "wb");
-            if (!fp || fwrite(f.second.data_ptr(), f.second.element_size(), f.second.numel(), fp) != (size_t)f.second.numel())
-                ERROR("cannot write %s/%s%s", dir.c_str(), kv.first.c_str(), f.first.c_str());
-            if (fp) fclose(fp);
-        }
-        fprintf(idx, "%s\t%ld\t%ld\n", kv.first.c_str(), (long)amax.numel(), (long)c.n);
-    }
-    fclose(idx);
-    fprintf(stderr, "fake quant calibration: wrote %zu layers to %s\n", fq_calib_acc->size(), dir.c_str());
+// fp8 formats: the scale of each row of x2 [rows, K], fp32 [rows, 1]: row absmax / fp8 max (gran 0), or the
+// tensor absmax / fp8 max for every row (gran -1)
+static at::Tensor row_scale(const at::Tensor &x2, const std::string &f, int64_t gran) {
+    const auto t = gran < 0 ? x2.reshape({1, -1}) : x2;
+    const float max = f == "fp8_e4m3" ? 448.f : 57344.f;
+    const auto scale = std::get<0>(t.abs().max(1, true)).to(at::kFloat).div_(max).clamp_min_(1e-12f);
+    return gran < 0 ? scale.expand({x2.size(0), 1}).contiguous() : scale;
 }
 
-static void fq_calib_add(const std::string &name, const at::Tensor &t) {
-    const auto x = t.reshape({-1, t.size(-1)}).to(at::kFloat);
-    auto H = at::matmul(x.t(), x).to(at::kCPU, at::kDouble);
-    auto amax = std::get<0>(x.abs().max(0)).to(at::kCPU);
-    std::lock_guard<std::mutex> lock(fq_calib_mtx);
-    if (!fq_calib_acc) {
-        fq_calib_acc = new std::map<std::string, fq_calib_t>;
-        std::atexit(fq_calib_write);
-    }
-    auto &c = (*fq_calib_acc)[name];
-    if (!c.H.defined()) {
-        c.H = H;
-        c.amax = amax;
-    } else {
-        c.H.add_(H);
-        c.amax = at::maximum(c.amax, amax);
-    }
-    c.n += x.size(0);
-}
+// The quantised weights, made on first use and kept (the weights never change). Only one thread uses them: real
+// quant runs on GPU 0 alone, with one model runner.
+static std::map<const void *, quant_tensor_t> quantised_weights;
 
-// Returns t fake-quantised if layer `name` is selected for this tensor kind, else t unchanged.
-static at::Tensor fq(const std::string &name, const at::Tensor &t, bool is_weight) {
+// linear(x, w, bias) with x and w quantised in format f, multiplied on the tensor cores.
+static at::Tensor real_quant_linear(const at::Tensor &x, const at::Tensor &w, const at::Tensor &bias,
+                                    const std::string &f, int64_t gran_w, int64_t gran_a) {
+    const int64_t K = x.size(-1), N = w.size(0);
+    TORCH_CHECK(x.scalar_type() == at::kHalf && w.scalar_type() == at::kHalf, "real quant needs fp16 inputs");
+    TORCH_CHECK(K % 128 == 0, "real quant needs the reduction dim to be a multiple of 128, got ", K);
+    TORCH_CHECK(w.is_contiguous(), "real quant needs contiguous weights");
+    const auto x2 = x.reshape({-1, K}).contiguous();
+    const int64_t M = x2.size(0);
+    const bool mx = f.rfind("mx", 0) == 0;
+
+    quant_tensor_t &b = quantised_weights[w.data_ptr()];
+    if (!b.elements.defined()) b = quantise_tensor(w, mx ? at::Tensor() : row_scale(w, f, gran_w), f);
+    const quant_tensor_t a = quantise_tensor(x2, mx ? at::Tensor() : row_scale(x2, f, gran_a), f);
+    const at::Tensor bias32 = bias.defined() ? bias.to(at::kFloat).contiguous() : bias;
+    auto sizes = x.sizes().vec();
+    sizes.back() = N;
+
+    // MX: the GEMM applies the block scales. fp8: it applies the row scales in its epilogue. Then the bias, in fp32,
+    // and it writes fp16.
+    auto y = at::empty({M, N}, x.options());
+    const int err = gemm(f.c_str(), a.elements.data_ptr(), b.elements.data_ptr(),
+                         mx ? a.scales.data_ptr() : nullptr, mx ? b.scales.data_ptr() : nullptr,
+                         mx ? nullptr : a.scales.data_ptr<float>(), mx ? nullptr : b.scales.data_ptr<float>(),
+                         bias32.defined() ? bias32.data_ptr<float>() : nullptr, y.data_ptr(), 1, M, N, K);
+    TORCH_CHECK(err == 0, "real quant GEMM failed (error ", err, ")");
+    return y.view(sizes);
+}
+#endif
+
+// linear layer `name`: a real low-precision GEMM if FQ_FORMAT / FQ_LAYERS select it, else an fp16 GEMM
+static at::Tensor fq_linear(const std::string &name, const at::Tensor &x, const at::Tensor &w, const at::Tensor &bias) {
     const fq_cfg_t &c = fq_cfg();
-    if (!is_weight && fq_calib_dir()) fq_calib_add(name, t);
-    if (c.format == "none" || !(is_weight ? c.w : c.a)) return t;
-    for (const auto &pat : c.layers)
-        if (fnmatch(pat.c_str(), name.c_str(), 0) == 0) return fake_quant(t, c.format, is_weight ? c.gran_w : c.gran_a);
-    return t;
+    if (c.format != "none" && fq_selected(name)) {
+#ifdef HAVE_CUDA  // without CUDA, fq_cfg() has already rejected any format
+        return real_quant_linear(x, w, bias, c.format, c.gran_w, c.gran_a);
+#endif
+    }
+    return at::linear(x, w, bias);
 }
 
 void apply_rounding(torch::Tensor &t, int remove_bits) {
@@ -206,7 +225,7 @@ torch::Tensor GatedMLPImpl::forward(const torch::Tensor &x) {
     const auto n1 = fq_name + ".up_proj", n2 = fq_name + ".down_proj";
 
     a = realtime();
-    t = at::linear(fq(n1, x, false), fq(n1, fc1->weight, true), fc1->bias);
+    t = fq_linear(n1, x, fc1->weight, fc1->bias);
     if (!x.device().is_cpu()) torch::cuda::synchronize(x.device().index());
     b = realtime();
     model_stats->time_up_proj += b-a;
@@ -229,7 +248,7 @@ torch::Tensor GatedMLPImpl::forward(const torch::Tensor &x) {
     model_stats->time_swiglu += b-a;
 
     a = realtime();
-    t = at::linear(fq(n2, t, false), fq(n2, fc2->weight, true), fc2->bias);
+    t = fq_linear(n2, t, fc2->weight, fc2->bias);
     if (!x.device().is_cpu()) torch::cuda::synchronize(x.device().index());
     b = realtime();
     model_stats->time_down_proj += b-a;
@@ -414,7 +433,7 @@ torch::Tensor MultiHeadAttentionImpl::forward(torch::Tensor x) {
     
     a = realtime();
     const auto nqkv = fq_name + ".qkv_proj";
-    auto qkv = at::linear(fq(nqkv, x, false), fq(nqkv, wqkv->weight, true), wqkv->bias)
+    auto qkv = fq_linear(nqkv, x, wqkv->weight, wqkv->bias)
                    .view({N, T, 3, nhead, head_dim});
     if (!x.device().is_cpu()) torch::cuda::synchronize(x.device().index());
     b = realtime();

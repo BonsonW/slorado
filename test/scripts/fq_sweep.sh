@@ -2,7 +2,7 @@
 # Fake-quant sweep: basecall with each fake-quant setting, align with minimap2, and write the identity
 # (matches / alignment block length) of every alignment, as scripts/calculate_basecalling_accuracy.sh does.
 #
-# usage: test/scripts/fq_sweep.sh <all|layer|batch|wa|w8a8|gptq> <model> <reads.blow5> <ref.idx|fa> <outdir> [gpu] [n_gpus]
+# usage: test/scripts/fq_sweep.sh <all|layer|batch|wa|w8a8|gptq|real> <model> <reads.blow5> <ref.idx|fa> <outdir> [gpu] [n_gpus]
 #   all    quantise tx*.qkv_proj, tx*.up_proj and tx*.down_proj together in every run
 #   layer  quantise one layer type per run, in every transformer block (tx*.qkv_proj, tx*.up_proj or tx*.down_proj)
 #   wa     weights and activations together, per layer type and on qkv/up/down at once: per-row weight scales (FQ_GRAN_W=row),
@@ -12,6 +12,9 @@
 #   gptq   as w8a8, but on GPTQ models from scripts/fq_gptq.py: GPTQ_DIR=<dir> holding <format>__<layer set>
 #          (e.g. fp8_e4m3__tx_qkv_proj, fp8_e4m3__tx3), GPTQ_FORMATS="fp8_e4m3 ..." (default fp8_e4m3).
 #          The weights are already quantised in those models, so only activations are fake-quantised (FQ_TARGET=a).
+#   real   fake vs real quantisation (FQ_REAL=1, real fp8 / MX tensor-core GEMMs) on the same GPU: every format with
+#          a real GEMM, weights and activations, per layer type and on qkv/up/down at once. Each setting runs twice,
+#          <name> (fake) and <name>_real.
 #   batch  GPU batch size (-C) sweep of per-tensor activation scaling, whose dynamic scale spans the whole batch
 #   gpu n_gpus  run every n_gpus-th run starting at run number gpu, on cuda:<gpu> (default: 0 1).
 #               For 4 GPUs start four copies with gpu = 0, 1, 2, 3 and n_gpus = 4, same outdir.
@@ -23,7 +26,7 @@
 set -e
 
 die() { echo "Error: $*" >&2; exit 1; }
-[ $# -eq 5 ] || [ $# -eq 7 ] || die "usage: $0 <all|layer|batch|wa|w8a8|gptq> <model> <reads.blow5> <ref.idx|fa> <outdir> [gpu] [n_gpus]"
+[ $# -eq 5 ] || [ $# -eq 7 ] || die "usage: $0 <all|layer|batch|wa|w8a8|gptq|real> <model> <reads.blow5> <ref.idx|fa> <outdir> [gpu] [n_gpus]"
 
 MODE=$1
 MODEL=$2
@@ -41,12 +44,13 @@ NTHREADS=$(( $(nproc) / N_GPUS ))
 [ -x $MINIMAP2 ] || die "$MINIMAP2 not found, run test/extensive.sh once to install it"
 
 # run <name> <format> <gran> <target> <layers> [slorado options]: basecall, align and score one fake-quant setting.
-# An option model=<dir> replaces <model> for this run.
+# An option model=<dir> replaces <model> for this run; an option real runs it with FQ_REAL=1.
 run() {
-    local name=$1 format=$2 gran=$3 target=$4 layers=$5 opts= model=$MODEL w
+    local name=$1 format=$2 gran=$3 target=$4 layers=$5 opts= model=$MODEL real=0 w
     for w in $6; do
         case $w in
             model=*) model=${w#model=} ;;
+            real)    real=1 ;;
             *)       opts="$opts $w" ;;
         esac
     done
@@ -61,7 +65,7 @@ run() {
     mkdir -p $dir
 
     # 1. basecall
-    export FQ_FORMAT=$format FQ_GRAN=$gran FQ_TARGET=$target FQ_LAYERS=$layers
+    export FQ_FORMAT=$format FQ_GRAN=$gran FQ_TARGET=$target FQ_LAYERS=$layers FQ_REAL=$real
     $SLORADO basecaller -x cuda:$GPU $opts -o $dir/reads.fastq $model $READS \
         < /dev/null 2> $dir/slorado.log || die "slorado failed, see $dir/slorado.log"
 
@@ -74,8 +78,8 @@ run() {
 
     # 4. run settings
     local n_reads=$(( $(wc -l < $dir/reads.fastq) / 4 ))
-    printf "format\tlayers\tgran\ttarget\tn_reads\topts\tgran_w\tmodel\n" > $dir/info.tsv
-    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" $format "$layers" $gran $target $n_reads "${opts:-none}" ${FQ_GRAN_W:-$gran} $model >> $dir/info.tsv
+    printf "format\tlayers\tgran\ttarget\tn_reads\topts\tgran_w\tmodel\treal\n" > $dir/info.tsv
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" $format "$layers" $gran $target $n_reads "${opts:-none}" ${FQ_GRAN_W:-$gran} $model $real >> $dir/info.tsv
 
     # identity.tsv is written last, so a run that was cut off is redone next time
     mv $dir/identity.tsv.tmp $dir/identity.tsv
@@ -181,6 +185,22 @@ runs_gptq() {
     done
 }
 
+# fake vs real quantisation, weights and activations, each setting as a fake / real pair
+runs_real() {
+    echo "none none row wa *"
+    for l in "tx_qkv_proj tx*.qkv_proj" "tx_up_proj tx*.up_proj" "tx_down_proj tx*.down_proj" \
+             "tx3 tx*.qkv_proj,tx*.up_proj,tx*.down_proj"; do
+        set -- $l
+        for fg in "fp8_e4m3 row" "fp8_e4m3 tensor" "fp8_e5m2 row" "mxfp8_e4m3 row" "mxfp8_e5m2 row" \
+                  "mxfp6_e2m3 row" "mxfp6_e3m2 row" "mxfp4 row"; do
+            set -- $1 $2 $fg
+            local n=$3; [ $4 = row ] || n=${3}_$4
+            echo "${n}__$1_wa      $3 $4 wa $2"
+            echo "${n}__$1_wa_real $3 $4 wa $2 real"
+        done
+    done
+}
+
 # GPU batch size sweep: per-tensor activation scales are taken over all chunks in the GPU batch, so they
 # (and the output) depend on -C. fp16 and per-row int8 are controls; none_C512_rep measures run-to-run noise.
 runs_batch() {
@@ -203,8 +223,9 @@ case $MODE in
     batch) RUNS=$(runs_batch) ;;
     w8a8)  RUNS=$(runs_w8a8) ;;
     gptq)  RUNS=$(runs_gptq) ;;
+    real)  RUNS=$(runs_real) ;;
     wa)    RUNS=$(runs_wa); export FQ_GRAN_W=row ;;
-    *)     die "mode must be all, layer, batch, wa, w8a8 or gptq, got '$MODE'" ;;
+    *)     die "mode must be all, layer, batch, wa, w8a8, gptq or real, got '$MODE'" ;;
 esac
 
 echo "$(echo "$RUNS" | wc -l) runs in total; this is cuda:$GPU, doing every ${N_GPUS}th starting at run $GPU"
