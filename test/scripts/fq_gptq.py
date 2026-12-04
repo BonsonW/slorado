@@ -13,7 +13,7 @@ RTN does, so --identity-h (H = I, where GPTQ reduces to RTN) must reproduce slor
 
 Weights are fp16 at run time: they are rounded to fp16 first, and the result is cast to fp16 as fake_quant.h does.
 
-usage: fq_gptq.py <model dir> <calib dir> <out dir> --format int8|fp8_e4m3|fp8_e5m2
+usage: fq_gptq.py <model dir> <calib dir> <out dir> --format fp8_e4m3|fp8_e5m2
                   [--layers tx*.qkv_proj,tx*.up_proj,tx*.down_proj] [--damp 0.01] [--block 128]
                   [--act-order] [--identity-h] [--device cuda]
 """
@@ -39,8 +39,6 @@ WEIGHT_FILE = {
 def row_scales(w, fmt):
     """One scale per row, from the row absmax (fake_quant.h)."""
     amax = w.abs().amax(1)
-    if fmt == 'int8':
-        return (amax / 127).clamp_min(1e-12)
     if fmt in ('fp8_e4m3', 'fp8_e5m2'):
         return (amax / (448.0 if fmt == 'fp8_e4m3' else 57344.0)).clamp_min(1e-12)
     raise ValueError(f'unsupported format {fmt}')
@@ -48,12 +46,9 @@ def row_scales(w, fmt):
 
 def quantise(w, scale, fmt):
     """Fake-quantise columns w [rows, k] with per-row scale [rows] (fp32 in, fp32 out)."""
-    if fmt == 'int8':
-        zp = torch.zeros(scale.shape, dtype=torch.int32, device=w.device)
-        return torch.fake_quantize_per_channel_affine(w, scale, zp, 0, -127, 127)
     e4m3 = fmt == 'fp8_e4m3'
     s = scale[:, None]
-    # GPTQ updates can push a weight past its row's original absmax: saturate like int8's clamp.
+    # GPTQ updates can push a weight past its row's original absmax: saturate at the format max.
     # For RTN (no updates) |w / s| <= max already, so this is the same as fake_quant.h.
     m = 448.0 if e4m3 else 57344.0
     v = (w / s).clamp(-m, m)
@@ -114,7 +109,7 @@ def main():
     ap.add_argument('model')
     ap.add_argument('calib')
     ap.add_argument('out')
-    ap.add_argument('--format', required=True, choices=['int8', 'fp8_e4m3', 'fp8_e5m2'])
+    ap.add_argument('--format', required=True, choices=['fp8_e4m3', 'fp8_e5m2'])
     ap.add_argument('--layers', default='tx*.qkv_proj,tx*.up_proj,tx*.down_proj')
     ap.add_argument('--damp', type=float, default=0.01)
     ap.add_argument('--block', type=int, default=128)

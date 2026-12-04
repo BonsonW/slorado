@@ -2,13 +2,15 @@
 # Fake-quant sweep: basecall with each fake-quant setting, align with minimap2, and write the identity
 # (matches / alignment block length) of every alignment, as scripts/calculate_basecalling_accuracy.sh does.
 #
-# usage: test/scripts/fq_sweep.sh <all|layer|batch|wa|w8a8|gptq> <model> <reads.blow5> <ref.idx|fa> <outdir> [gpu] [n_gpus]
+# usage: test/scripts/fq_sweep.sh <all|layer|batch|wa|w8a8|rtn|gptq> <model> <reads.blow5> <ref.idx|fa> <outdir> [gpu] [n_gpus]
 #   all    quantise tx*.qkv_proj, tx*.up_proj and tx*.down_proj together in every run
 #   layer  quantise one layer type per run, in every transformer block (tx*.qkv_proj, tx*.up_proj or tx*.down_proj)
 #   wa     weights and activations together, per layer type and on qkv/up/down at once: per-row weight scales (FQ_GRAN_W=row),
-#          activation scales per row, per tensor or per group of 128 (FQ_GRAN); int8/fp8 only
-#   w8a8   RTN W8A8 with per-row scales for weights and activations (int8, fp8_e4m3, fp8_e5m2), one layer type
+#          activation scales per row, per tensor or per group of 128 (FQ_GRAN); fp8 only
+#   w8a8   RTN W8A8 with per-row scales for weights and activations (fp8_e4m3, fp8_e5m2), one layer type
 #          per run and then qkv/up/down together
+#   rtn    RTN weights and activations, no per-tensor scales: fp8_e4m3 and fp8_e5m2 with per-row scales (W8A8)
+#          and mxfp8_e4m3, mxfp8_e5m2 and mxfp4 (32-element blocks), one layer type per run and then qkv/up/down together
 #   gptq   as w8a8, but on GPTQ models from scripts/fq_gptq.py: GPTQ_DIR=<dir> holding <format>__<layer set>
 #          (e.g. fp8_e4m3__tx_qkv_proj, fp8_e4m3__tx3), GPTQ_FORMATS="fp8_e4m3 ..." (default fp8_e4m3).
 #          The weights are already quantised in those models, so only activations are fake-quantised (FQ_TARGET=a).
@@ -23,7 +25,7 @@
 set -e
 
 die() { echo "Error: $*" >&2; exit 1; }
-[ $# -eq 5 ] || [ $# -eq 7 ] || die "usage: $0 <all|layer|batch|wa|w8a8|gptq> <model> <reads.blow5> <ref.idx|fa> <outdir> [gpu] [n_gpus]"
+[ $# -eq 5 ] || [ $# -eq 7 ] || die "usage: $0 <all|layer|batch|wa|w8a8|rtn|gptq> <model> <reads.blow5> <ref.idx|fa> <outdir> [gpu] [n_gpus]"
 
 MODE=$1
 MODEL=$2
@@ -87,26 +89,19 @@ runs_all() {
     T=tx_qkv_proj_tx_up_proj_tx_down_proj
     echo "none none row wa *"
     # weight only
-    echo "int8__${T}_w             int8       row    w  $L"
-    echo "int8_tensor__${T}_w      int8       tensor w  $L"
     echo "fp8_e4m3__${T}_w         fp8_e4m3   row    w  $L"
     echo "fp8_e4m3_tensor__${T}_w  fp8_e4m3   tensor w  $L"
     echo "fp8_e5m2__${T}_w         fp8_e5m2   row    w  $L"
     echo "fp8_e5m2_tensor__${T}_w  fp8_e5m2   tensor w  $L"
     # activation only
-    echo "int8__${T}_a             int8       row    a  $L"
-    echo "int8_tensor__${T}_a      int8       tensor a  $L"
     echo "fp8_e4m3__${T}_a         fp8_e4m3   row    a  $L"
     echo "fp8_e4m3_tensor__${T}_a  fp8_e4m3   tensor a  $L"
     echo "fp8_e5m2__${T}_a         fp8_e5m2   row    a  $L"
     echo "fp8_e5m2_tensor__${T}_a  fp8_e5m2   tensor a  $L"
-    # microscaling, weights and activations (OCP MX: shared E8M0 scale per 32-element block; FQ_GRAN=row is plain MX)
-    echo "mxint8__${T}_wa              mxint8      row    wa $L"
-    echo "mxfp8_e4m3__${T}_wa          mxfp8_e4m3  row    wa $L"
-    echo "mxfp8_e5m2__${T}_wa          mxfp8_e5m2  row    wa $L"
-    echo "mxfp6_e2m3__${T}_wa          mxfp6_e2m3  row    wa $L"
-    echo "mxfp6_e3m2__${T}_wa          mxfp6_e3m2  row    wa $L"
-    echo "mxfp4__${T}_wa               mxfp4       row    wa $L"
+    # microscaling, weights and activations (OCP MX: one shared E8M0 scale per 32-element block, FQ_GRAN=block32)
+    echo "mxfp8_e4m3__${T}_wa          mxfp8_e4m3  block32 wa $L"
+    echo "mxfp8_e5m2__${T}_wa          mxfp8_e5m2  block32 wa $L"
+    echo "mxfp4__${T}_wa               mxfp4       block32 wa $L"
 }
 
 runs_layer() {
@@ -115,26 +110,19 @@ runs_layer() {
         L=tx*.$t
         T=tx_$t
         # weight only
-        echo "int8__${T}_w             int8       row    w  $L"
-        echo "int8_tensor__${T}_w      int8       tensor w  $L"
         echo "fp8_e4m3__${T}_w         fp8_e4m3   row    w  $L"
         echo "fp8_e4m3_tensor__${T}_w  fp8_e4m3   tensor w  $L"
         echo "fp8_e5m2__${T}_w         fp8_e5m2   row    w  $L"
         echo "fp8_e5m2_tensor__${T}_w  fp8_e5m2   tensor w  $L"
         # activation only
-        echo "int8__${T}_a             int8       row    a  $L"
-        echo "int8_tensor__${T}_a      int8       tensor a  $L"
         echo "fp8_e4m3__${T}_a         fp8_e4m3   row    a  $L"
         echo "fp8_e4m3_tensor__${T}_a  fp8_e4m3   tensor a  $L"
         echo "fp8_e5m2__${T}_a         fp8_e5m2   row    a  $L"
         echo "fp8_e5m2_tensor__${T}_a  fp8_e5m2   tensor a  $L"
-        # microscaling, weights and activations (OCP MX: shared E8M0 scale per 32-element block; FQ_GRAN=row is plain MX)
-        echo "mxint8__${T}_wa              mxint8      row    wa $L"
-        echo "mxfp8_e4m3__${T}_wa          mxfp8_e4m3  row    wa $L"
-        echo "mxfp8_e5m2__${T}_wa          mxfp8_e5m2  row    wa $L"
-        echo "mxfp6_e2m3__${T}_wa          mxfp6_e2m3  row    wa $L"
-        echo "mxfp6_e3m2__${T}_wa          mxfp6_e3m2  row    wa $L"
-        echo "mxfp4__${T}_wa               mxfp4       row    wa $L"
+        # microscaling, weights and activations (OCP MX: one shared E8M0 scale per 32-element block, FQ_GRAN=block32)
+        echo "mxfp8_e4m3__${T}_wa          mxfp8_e4m3  block32 wa $L"
+        echo "mxfp8_e5m2__${T}_wa          mxfp8_e5m2  block32 wa $L"
+        echo "mxfp4__${T}_wa               mxfp4       block32 wa $L"
     done
 }
 
@@ -146,7 +134,7 @@ runs_wa() {
     for l in "tx_qkv_proj tx*.qkv_proj" "tx_up_proj tx*.up_proj" "tx_down_proj tx*.down_proj" \
              "tx3 tx*.qkv_proj,tx*.up_proj,tx*.down_proj"; do
         set -- $l
-        for f in int8 fp8_e4m3 fp8_e5m2; do
+        for f in fp8_e4m3 fp8_e5m2; do
             for g in row tensor g128; do
                 echo "${f}__wrow_a${g}__$1_wa $f $g wa $2"
             done
@@ -158,11 +146,25 @@ runs_wa() {
 # Formats in the outer loop so fp8_e5m2 (the expected negative example) runs last.
 runs_w8a8() {
     echo "none none row wa *"
-    for f in int8 fp8_e4m3 fp8_e5m2; do
+    for f in fp8_e4m3 fp8_e5m2; do
         for l in "tx_qkv_proj tx*.qkv_proj" "tx_up_proj tx*.up_proj" "tx_down_proj tx*.down_proj" \
                  "tx3 tx*.qkv_proj,tx*.up_proj,tx*.down_proj"; do
             set -- $l
             echo "${f}__$1_wa $f row wa $2"
+        done
+    done
+}
+
+# RTN, weights and activations: per-row fp8 (W8A8) and MX (block32), no per-tensor scaling.
+# One layer type per run (in every transformer block), then all three together (tx3).
+runs_rtn() {
+    echo "none none row wa *"
+    # the slow tx3 runs (all three layer types) first, so they land on consecutive GPUs instead of all on one
+    for l in "tx3 tx*.qkv_proj,tx*.up_proj,tx*.down_proj" \
+             "tx_qkv_proj tx*.qkv_proj" "tx_up_proj tx*.up_proj" "tx_down_proj tx*.down_proj"; do
+        for f in "fp8_e4m3 row" "fp8_e5m2 row" "mxfp8_e4m3 block32" "mxfp8_e5m2 block32" "mxfp4 block32"; do
+            set -- $f $l
+            echo "${1}__$3_wa $1 $2 wa $4"
         done
     done
 }
@@ -182,14 +184,12 @@ runs_gptq() {
 }
 
 # GPU batch size sweep: per-tensor activation scales are taken over all chunks in the GPU batch, so they
-# (and the output) depend on -C. fp16 and per-row int8 are controls; none_C512_rep measures run-to-run noise.
+# (and the output) depend on -C. fp16 and per-row fp8_e4m3 are controls; none_C512_rep measures run-to-run noise.
 runs_batch() {
     for C in 64 128 256 512; do
         echo "none_C$C                            none      row    wa *             -C $C"
-        echo "int8__tx_down_proj_a_C$C            int8      row    a  tx*.down_proj -C $C"
-        echo "int8_tensor__tx_down_proj_a_C$C     int8      tensor a  tx*.down_proj -C $C"
+        echo "fp8_e4m3__tx_down_proj_a_C$C        fp8_e4m3  row    a  tx*.down_proj -C $C"
         echo "fp8_e4m3_tensor__tx_down_proj_a_C$C fp8_e4m3  tensor a  tx*.down_proj -C $C"
-        echo "int8_tensor__tx_qkv_proj_a_C$C      int8      tensor a  tx*.qkv_proj  -C $C"
         echo "fp8_e4m3_tensor__tx_qkv_proj_a_C$C  fp8_e4m3  tensor a  tx*.qkv_proj  -C $C"
         echo "fp8_e5m2_tensor__tx_qkv_proj_a_C$C  fp8_e5m2  tensor a  tx*.qkv_proj  -C $C"
     done
@@ -202,9 +202,10 @@ case $MODE in
     layer) RUNS=$(runs_layer) ;;
     batch) RUNS=$(runs_batch) ;;
     w8a8)  RUNS=$(runs_w8a8) ;;
+    rtn)   RUNS=$(runs_rtn) ;;
     gptq)  RUNS=$(runs_gptq) ;;
     wa)    RUNS=$(runs_wa); export FQ_GRAN_W=row ;;
-    *)     die "mode must be all, layer, batch, wa, w8a8 or gptq, got '$MODE'" ;;
+    *)     die "mode must be all, layer, batch, wa, w8a8, rtn or gptq, got '$MODE'" ;;
 esac
 
 echo "$(echo "$RUNS" | wc -l) runs in total; this is cuda:$GPU, doing every ${N_GPUS}th starting at run $GPU"

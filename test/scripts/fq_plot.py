@@ -14,9 +14,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy.stats import gaussian_kde
 
-FORMAT_ORDER = ["int8", "mxint8", "fp8_e4m3", "mxfp8_e4m3", "fp8_e5m2", "mxfp8_e5m2",
-                "mxfp6_e2m3", "mxfp6_e3m2", "int4", "mxfp4"]
-GRAN_ORDER = lambda g: (0, 0) if g == "row" else (1, 0) if g == "tensor" else (2, int(g[1:]))
+FORMAT_ORDER = ["fp8_e4m3", "mxfp8_e4m3", "fp8_e5m2", "mxfp8_e5m2", "mxfp4"]
+GRAN_ORDER = lambda g: (0, 0) if g in ("row", "block32") else (1, 0) if g == "tensor" else (2, int(g[1:]))
 INK, MUTED, GRID, SERIES, BASE = "#1a1a19", "#6b6a63", "#e6e5e0", "#2a78d6", "#a3a29a"
 
 
