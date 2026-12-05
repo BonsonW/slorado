@@ -9,7 +9,7 @@ CPPFLAGS += -I slow5lib/include/ \
 			-I thirdparty/tomlc99/ \
 			-I openfish/include
 CFLAGS	+= 	-g -Wall -O2
-CXXFLAGS   += -g -Wall -O2 -std=c++17
+CXXFLAGS   += -g -Wall -O2 -std=c++20
 DEPFLAGS = -MMD -MP -MF $(@:.o=.d)
 LIBS    +=  -Wl,-rpath,'$$ORIGIN/$(LIBTORCH_DIR)/lib' -Wl,-rpath,'$$ORIGIN/../lib' \
 			-Wl,-rpath,$(LIBTORCH_DIR)/lib \
@@ -79,6 +79,7 @@ ifdef cuda
 	CPPFLAGS += -I $(CUDA_INC)
 	LIBS += -Wl,--as-needed -lpthread -Wl,--no-as-needed,"$(LIBTORCH_DIR)/lib/libtorch_cuda.so" -Wl,--as-needed,"$(LIBTORCH_DIR)/lib/libc10_cuda.so"
 	LDFLAGS += -L$(CUDA_LIB) -lcudart_static -lrt -ldl
+	OBJ += $(BUILD_DIR)/real_quant.o
 else ifdef rocm
 	CPPFLAGS += -DUSE_GPU=1 -DHAVE_ROCM=1 -D__HIP_PLATFORM_AMD__
 	ROCM_ROOT ?= /opt/rocm
@@ -147,6 +148,13 @@ $(BUILD_DIR)/ModBaseModel.o: thirdparty/dorado/ModBaseModel.cpp
 $(BUILD_DIR)/model_config.o: thirdparty/dorado/model_config.cpp
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(DEPFLAGS) $< -c -o $@
 
+# real quantisation (CUTLASS submodule) for this machine's sm_120 GPU; the .so is for test/python
+$(BUILD_DIR)/real_quant.o: thirdparty/dorado/real_quant.cu
+	$(CUDA_ROOT)/bin/nvcc -O3 -gencode arch=compute_120a,code=sm_120a --expt-relaxed-constexpr -Xcompiler -fPIC \
+		-I thirdparty/cutlass/include -c $< -o $@
+$(BUILD_DIR)/libreal_quant.so: $(BUILD_DIR)/real_quant.o
+	$(CUDA_ROOT)/bin/nvcc -shared $< -o $@
+
 # toml
 $(BUILD_DIR)/toml.o: thirdparty/tomlc99/toml.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(DEPFLAGS) $< -c -o $@
@@ -158,7 +166,7 @@ slow5lib/lib/libslow5.a:
 	$(MAKE) -C slow5lib zstd=$(zstd) no_simd=$(no_simd) zstd_local=$(zstd_local) lib/libslow5.a
 
 clean:
-	rm -rf $(BINARY) $(BUILD_DIR)/*.o $(BUILD_DIR)/*.d
+	rm -rf $(BINARY) $(BUILD_DIR)/*.o $(BUILD_DIR)/*.d $(BUILD_DIR)/*.so
 	make -C slow5lib clean
 	make -C openfish clean
 

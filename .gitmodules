@@ -4,3 +4,6 @@
 [submodule "openfish"]
 	path = openfish
 	url = https://github.com/warp9seq/openfish.git
+[submodule "thirdparty/cutlass"]
+	path = thirdparty/cutlass
+	url = https://github.com/NVIDIA/cutlass.git
