@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Overlaid identity histograms in the same style as slorado test/scripts/plot_identity.py.
+Values outside --xlim are left out of the bars (n, mean and median still use all values).
 usage: plot_identity_hist.py scores1 [scores2 ...] --labels L1 [L2 ...] --out out.png [--xlim 0 1] [--bin 0.005]"""
 import argparse
 import os
@@ -46,8 +47,8 @@ bins = np.arange(lo, hi + a.bin / 2, a.bin)
 for i, (p, label) in enumerate(zip(a.inputs, labels)):
     c = colors[i % len(colors)]
     s = read_scores(p)
-    ax.hist(np.clip(s, lo, hi), bins=bins, color=c, alpha=0.35, label=f'{label} (n={len(s):,})')
-    ax.hist(np.clip(s, lo, hi), bins=bins, color=c, histtype='step', linewidth=1.5)
+    ax.hist(s, bins=bins, color=c, alpha=0.35, label=f'{label} (n={len(s):,})')
+    ax.hist(s, bins=bins, color=c, histtype='step', linewidth=1.5)
     ax.axvline(s.mean(), color=c, linestyle='--', linewidth=1.5, label=f'{label} mean={s.mean():.4f}')
     ax.axvline(np.median(s), color=c, linestyle=':', linewidth=1.5, label=f'{label} median={np.median(s):.4f}')
 

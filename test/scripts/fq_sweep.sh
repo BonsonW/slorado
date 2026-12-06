@@ -11,8 +11,8 @@
 #          per run and then qkv/up/down together
 #   rtn    RTN weights and activations, no per-tensor scales: fp8_e4m3 and fp8_e5m2 with per-row scales (W8A8)
 #          and mxfp8_e4m3, mxfp8_e5m2 and mxfp4 (32-element blocks), one layer type per run and then qkv/up/down together
-#   gptq   as w8a8, but on GPTQ models from scripts/fq_gptq.py: GPTQ_DIR=<dir> holding <format>__<layer set>
-#          (e.g. fp8_e4m3__tx_qkv_proj, fp8_e4m3__tx3), GPTQ_FORMATS="fp8_e4m3 ..." (default fp8_e4m3).
+#   gptq   as rtn, but on GPTQ models from test/scripts/fq_gptq.py: GPTQ_DIR=<dir> holding <format>__<layer set>
+#          (e.g. mxfp4__tx_qkv_proj, mxfp4__tx3), GPTQ_FORMATS="mxfp4 ..." (default "mxfp4 fp8_e4m3").
 #          The weights are already quantised in those models, so only activations are fake-quantised (FQ_TARGET=a).
 #   batch  GPU batch size (-C) sweep of per-tensor activation scaling, whose dynamic scale spans the whole batch
 #   gpu n_gpus  run every n_gpus-th run starting at run number gpu, on cuda:<gpu> (default: 0 1).
@@ -169,16 +169,19 @@ runs_rtn() {
     done
 }
 
-# GPTQ W8A8: same runs as w8a8, each on the GPTQ model quantised on exactly that layer set
+# GPTQ: same grid as rtn, each on the GPTQ model quantised on exactly that layer set. The weights are already
+# quantised in those models, so only activations are fake-quantised here (FQ_TARGET=a), with the format's own
+# scales (fp8 per row, MX block32). The slow tx3 runs come first so they spread over the GPUs.
 runs_gptq() {
     [ -n "$GPTQ_DIR" ] || die "set GPTQ_DIR for mode gptq"
     echo "none none row wa *"
-    for f in ${GPTQ_FORMATS:-fp8_e4m3}; do
-        for l in "tx_qkv_proj tx*.qkv_proj" "tx_up_proj tx*.up_proj" "tx_down_proj tx*.down_proj" \
-                 "tx3 tx*.qkv_proj,tx*.up_proj,tx*.down_proj"; do
+    for l in "tx3 tx*.qkv_proj,tx*.up_proj,tx*.down_proj" \
+             "tx_qkv_proj tx*.qkv_proj" "tx_up_proj tx*.up_proj" "tx_down_proj tx*.down_proj"; do
+        for f in ${GPTQ_FORMATS:-mxfp4 fp8_e4m3}; do
             set -- $l
             [ -d "$GPTQ_DIR/${f}__$1" ] || die "missing GPTQ model $GPTQ_DIR/${f}__$1"
-            echo "${f}_gptq__$1_wa $f row a $2 model=$GPTQ_DIR/${f}__$1"
+            g=row; case $f in mx*) g=block32 ;; esac
+            echo "${f}_gptq__$1_wa $f $g a $2 model=$GPTQ_DIR/${f}__$1"
         done
     done
 }

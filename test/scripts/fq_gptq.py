@@ -7,13 +7,14 @@ weight-only), so the weights are not quantised a second time; activations are fa
 
 Hessians come from a slorado calibration dump (FQ_CALIB=<dir>, fp16 model, FQ_FORMAT unset): H = X^T X of
 each layer's input over the calibration reads. All layers use H from the unquantised model (non-sequential
-GPTQ). Weight scales are per row (output channel), fixed from the weights before GPTQ exactly as slorado's
-RTN does, so --identity-h (H = I, where GPTQ reduces to RTN) must reproduce slorado's RTN weights exactly:
+GPTQ). Weight scales are fixed from the weights before GPTQ exactly as slorado's RTN does: fp8 formats one per
+row (output channel), MX formats one shared E8M0 scale per row and 32-column block (OCP MX v1.0). So
+--identity-h (H = I, where GPTQ reduces to RTN) must reproduce slorado's RTN weights exactly:
     model_rtn = fq_gptq.py --identity-h ...;  slorado FQ_TARGET=a on model_rtn == slorado FQ_TARGET=w on model
 
 Weights are fp16 at run time: they are rounded to fp16 first, and the result is cast to fp16 as fake_quant.h does.
 
-usage: fq_gptq.py <model dir> <calib dir> <out dir> --format fp8_e4m3|fp8_e5m2
+usage: fq_gptq.py <model dir> <calib dir> <out dir> --format fp8_e4m3|fp8_e5m2|mxfp8_e4m3|mxfp8_e5m2|mxfp4
                   [--layers tx*.qkv_proj,tx*.up_proj,tx*.down_proj] [--damp 0.01] [--block 128]
                   [--act-order] [--identity-h] [--device cuda]
 """
@@ -35,24 +36,49 @@ WEIGHT_FILE = {
 }
 
 
-# --- per-row fake quant, the same arithmetic as thirdparty/dorado/fake_quant.h (gran 0) -----------------
+# --- fake quant, the same arithmetic as thirdparty/dorado/fake_quant.h ---------------------------------
+# fp8: one scale per row (gran 0). MX: one E8M0 scale per row and block of 32 columns (gran 32).
+FP8_MAX = {'fp8_e4m3': 448.0, 'fp8_e5m2': 57344.0}
+MX_EMAX = {'mxfp8_e4m3': 8, 'mxfp8_e5m2': 15, 'mxfp4': 2}
+MX_BLOCK = 32
+
+
 def row_scales(w, fmt):
-    """One scale per row, from the row absmax (fake_quant.h)."""
-    amax = w.abs().amax(1)
-    if fmt in ('fp8_e4m3', 'fp8_e5m2'):
-        return (amax / (448.0 if fmt == 'fp8_e4m3' else 57344.0)).clamp_min(1e-12)
+    """Weight scales fixed before GPTQ: [rows] for fp8 (row absmax / max), [rows, cols / 32] for MX
+    (2^(floor(log2(block absmax)) - emax), clamped to the E8M0 range)."""
+    if fmt in FP8_MAX:
+        return (w.abs().amax(1) / FP8_MAX[fmt]).clamp_min(1e-12)
+    if fmt in MX_EMAX:
+        assert w.shape[1] % MX_BLOCK == 0, w.shape
+        amax = w.abs().view(w.shape[0], -1, MX_BLOCK).amax(-1)
+        return torch.exp2((torch.floor(torch.log2(amax)) - MX_EMAX[fmt]).clamp(-127, 127))
     raise ValueError(f'unsupported format {fmt}')
 
 
-def quantise(w, scale, fmt):
-    """Fake-quantise columns w [rows, k] with per-row scale [rows] (fp32 in, fp32 out)."""
-    e4m3 = fmt == 'fp8_e4m3'
-    s = scale[:, None]
-    # GPTQ updates can push a weight past its row's original absmax: saturate at the format max.
-    # For RTN (no updates) |w / s| <= max already, so this is the same as fake_quant.h.
-    m = 448.0 if e4m3 else 57344.0
-    v = (w / s).clamp(-m, m)
-    return v.to(torch.float8_e4m3fn if e4m3 else torch.float8_e5m2).to(torch.float32) * s
+def round_minifloat(x, emin, mbits, mx):
+    """Round to a sign-magnitude minifloat grid (RNE, saturating, with subnormals), as fake_quant.h."""
+    step = torch.exp2(torch.floor(torch.log2(x.abs())).clamp_min(emin) - mbits)
+    return (torch.round(x / step) * step).clamp(-mx, mx)
+
+
+def quantise(w, scale, fmt, col0=0):
+    """Fake-quantise columns w [rows, k] (columns col0 .. col0 + k - 1 of the weight) with the scales from
+    row_scales (fp32 in, fp32 out). GPTQ updates can push a weight past its original row / block absmax:
+    saturate at the format max. For RTN (no updates) |w / s| <= max already, so this is fake_quant.h."""
+    if fmt in FP8_MAX:
+        s = scale[:, None]
+        m = FP8_MAX[fmt]
+        v = (w / s).clamp(-m, m)
+        return v.to(torch.float8_e4m3fn if fmt == 'fp8_e4m3' else torch.float8_e5m2).to(torch.float32) * s
+    s = scale[:, (col0 + torch.arange(w.shape[1], device=w.device)) // MX_BLOCK]
+    v = w / s
+    if fmt == 'mxfp8_e4m3':
+        v = v.clamp(-448, 448).to(torch.float8_e4m3fn).to(torch.float32)
+    elif fmt == 'mxfp8_e5m2':
+        v = v.clamp(-57344, 57344).to(torch.float8_e5m2).to(torch.float32)
+    else:  # mxfp4 (e2m1)
+        v = round_minifloat(v, 0, 1, 6.0)
+    return v * s
 
 
 # --- GPTQ (Frantar et al. 2022, reference implementation structure) -------------------------------------
@@ -62,6 +88,9 @@ def gptq(W, H, fmt, damp=0.01, block=128, act_order=False):
     W = W.clone()
     H = H.clone().to(torch.float64)
     scale = row_scales(W, fmt)  # fixed before any update, as slorado RTN
+    if act_order:
+        assert fmt in FP8_MAX, 'act-order permutes columns, which would mix MX blocks'
+
 
     dead = torch.diag(H) == 0
     H[dead, dead] = 1
@@ -85,7 +114,7 @@ def gptq(W, H, fmt, damp=0.01, block=128, act_order=False):
         Hinv1 = Hinv[i1:i2, i1:i2]
         for i in range(i2 - i1):
             w = W1[:, i:i + 1]
-            q = quantise(w, scale, fmt)
+            q = quantise(w, scale, fmt, i1 + i)
             Q1[:, i:i + 1] = q
             err = (w - q) / Hinv1[i, i]
             W1[:, i:] -= err @ Hinv1[i:i + 1, i:]
@@ -109,7 +138,7 @@ def main():
     ap.add_argument('model')
     ap.add_argument('calib')
     ap.add_argument('out')
-    ap.add_argument('--format', required=True, choices=['fp8_e4m3', 'fp8_e5m2'])
+    ap.add_argument('--format', required=True, choices=list(FP8_MAX) + list(MX_EMAX))
     ap.add_argument('--layers', default='tx*.qkv_proj,tx*.up_proj,tx*.down_proj')
     ap.add_argument('--damp', type=float, default=0.01)
     ap.add_argument('--block', type=int, default=128)

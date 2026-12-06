@@ -15,7 +15,10 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
 #include <fnmatch.h>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -32,6 +35,7 @@ using Slice = torch::indexing::Slice;
 //   FQ_GRAN    scale granularity. fp8 formats: row (default) | tensor | g<N>, e.g. g128.
 //              MX formats: block32 (default, and the only value)
 //   FQ_GRAN_W, FQ_GRAN_A  same values, override FQ_GRAN for weights / activations only
+//   FQ_CALIB   <dir>: dump calibration statistics of the layer inputs for GPTQ (see fq_calib_add below)
 // fp8 formats use one absmax scale per row (per-token for activations, per-output-channel for
 // weights), per tensor (dynamic, so activation scales depend on the whole batch), or per group of N
 // along the reduction dim. MX formats follow OCP MX v1.0: one shared E8M0 scale per block of 32 along
@@ -99,9 +103,67 @@ static const fq_cfg_t &fq_cfg() {
     return cfg;
 }
 
+// Calibration dump for GPTQ / SmoothQuant: FQ_CALIB=<dir> accumulates, for the input of every linear layer
+// that goes through fq(), H = X^T X (fp32 per batch, summed in fp64), the per-channel absmax and the number of
+// rows (tokens) of X, where X is the input flattened to [tokens, in_features]. Taken before any fake quant, so
+// run it with FQ_FORMAT unset to get fp16 statistics. Written at exit to <dir>/<layer>.H.f64 (in x in, row
+// major), <dir>/<layer>.amax.f32 (in) and one line "<layer> <in> <tokens>" per layer in <dir>/index.tsv.
+// The last GPU batch may be padded with zero chunks: they add rows to the token count but nothing to H/amax.
+struct fq_calib_t {
+    at::Tensor H, amax;  // CPU, fp64 / fp32
+    int64_t n = 0;
+};
+static std::mutex fq_calib_mtx;
+static std::map<std::string, fq_calib_t> *fq_calib_acc = nullptr;
+
+static const char *fq_calib_dir() {
+    static const char *d = getenv("FQ_CALIB");
+    return d;
+}
+
+static void fq_calib_write() {
+    const std::string dir = fq_calib_dir();
+    FILE *idx = fopen((dir + "/index.tsv").c_str(), "w");
+    if (!idx) { ERROR("cannot write %s/index.tsv", dir.c_str()); return; }
+    for (const auto &kv : *fq_calib_acc) {
+        const auto &c = kv.second;
+        const auto H = c.H.contiguous(), amax = c.amax.contiguous();
+        for (const auto &f : {std::make_pair(std::string(".H.f64"), H), std::make_pair(std::string(".amax.f32"), amax)}) {
+            FILE *fp = fopen((dir + "/" + kv.first + f.first).c_str(), "wb");
+            if (!fp || fwrite(f.second.data_ptr(), f.second.element_size(), f.second.numel(), fp) != (size_t)f.second.numel())
+                ERROR("cannot write %s/%s%s", dir.c_str(), kv.first.c_str(), f.first.c_str());
+            if (fp) fclose(fp);
+        }
+        fprintf(idx, "%s\t%ld\t%ld\n", kv.first.c_str(), (long)amax.numel(), (long)c.n);
+    }
+    fclose(idx);
+    fprintf(stderr, "fake quant calibration: wrote %zu layers to %s\n", fq_calib_acc->size(), dir.c_str());
+}
+
+static void fq_calib_add(const std::string &name, const at::Tensor &t) {
+    const auto x = t.reshape({-1, t.size(-1)}).to(at::kFloat);
+    auto H = at::matmul(x.t(), x).to(at::kCPU, at::kDouble);
+    auto amax = std::get<0>(x.abs().max(0)).to(at::kCPU);
+    std::lock_guard<std::mutex> lock(fq_calib_mtx);
+    if (!fq_calib_acc) {
+        fq_calib_acc = new std::map<std::string, fq_calib_t>;
+        std::atexit(fq_calib_write);
+    }
+    auto &c = (*fq_calib_acc)[name];
+    if (!c.H.defined()) {
+        c.H = H;
+        c.amax = amax;
+    } else {
+        c.H.add_(H);
+        c.amax = at::maximum(c.amax, amax);
+    }
+    c.n += x.size(0);
+}
+
 // Returns t fake-quantised if layer `name` is selected for this tensor kind, else t unchanged.
 static at::Tensor fq(const std::string &name, const at::Tensor &t, bool is_weight) {
     const fq_cfg_t &c = fq_cfg();
+    if (!is_weight && fq_calib_dir()) fq_calib_add(name, t);
     if (c.format == "none" || !(is_weight ? c.w : c.a)) return t;
     for (const auto &pat : c.layers)
         if (fnmatch(pat.c_str(), name.c_str(), 0) == 0) return fake_quant(t, c.format, is_weight ? c.gran_w : c.gran_a);
