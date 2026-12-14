@@ -2,7 +2,7 @@
 # Fake-quant sweep: basecall with each fake-quant setting, align with minimap2, and write the identity
 # (matches / alignment block length) of every alignment, as scripts/calculate_basecalling_accuracy.sh does.
 #
-# usage: test/scripts/fq_sweep.sh <all|layer|batch|wa|w8a8|rtn|gptq> <model> <reads.blow5> <ref.idx|fa> <outdir> [gpu] [n_gpus]
+# usage: test/scripts/fq_sweep.sh <all|layer|batch|wa|w8a8|rtn|gptq|quarot|ptq> <model> <reads.blow5> <ref.idx|fa> <outdir> [gpu] [n_gpus]
 #   all    quantise tx*.qkv_proj, tx*.up_proj and tx*.down_proj together in every run
 #   layer  quantise one layer type per run, in every transformer block (tx*.qkv_proj, tx*.up_proj or tx*.down_proj)
 #   wa     weights and activations together, per layer type and on qkv/up/down at once: per-row weight scales (FQ_GRAN_W=row),
@@ -14,8 +14,15 @@
 #   gptq   as rtn, but on GPTQ models from test/scripts/fq_gptq.py: GPTQ_DIR=<dir> holding <format>__<layer set>
 #          (e.g. mxfp4__tx_qkv_proj, mxfp4__tx3), GPTQ_FORMATS="mxfp4 ..." (default "mxfp4 fp8_e4m3").
 #          The weights are already quantised in those models, so only activations are fake-quantised (FQ_TARGET=a).
+#   quarot as rtn, with QuaRot-style rotation of the inputs and weights of the quantised layers (FQ_ROT):
+#          QUAROT_DIR=<dir> holding one rotation dir per kind from test/scripts/fq_rot.py (e.g. full, block32),
+#          QUAROT_ROTS="block32" (default; e.g. "full block32") picks the kinds, QUAROT_FORMATS="mxfp4" (default) the formats.
+#   ptq    output dirs of test/scripts/fq_quarot.py (rotation, optionally GPTQ): PTQ_MODELS="<dir> ..."; each run is
+#          named after its dir, runs <dir>/model with the slorado settings in <dir>/fq.env (FQ_TARGET=a, FQ_ROT, FQ_ROT_W=0)
 #   batch  GPU batch size (-C) sweep of per-tensor activation scaling, whose dynamic scale spans the whole batch
 #   gpu n_gpus  run every n_gpus-th run starting at run number gpu, on cuda:<gpu> (default: 0 1).
+#   FQ_SWEEP_ONLY=<grep -E pattern>  only the runs whose line ("<run name> <format> ...") matches, e.g.
+#               '^mxfp4_rotfull__tx3_wa ' (to place single runs by hand; with CUDA_VISIBLE_DEVICES for the device)
 #               For 4 GPUs start four copies with gpu = 0, 1, 2, 3 and n_gpus = 4, same outdir.
 #
 # Each run writes <outdir>/<run>/{reads.fastq,reads.paf,identity.tsv,info.tsv}; <outdir>/none is the fp16
@@ -43,12 +50,15 @@ NTHREADS=$(( $(nproc) / N_GPUS ))
 [ -x $MINIMAP2 ] || die "$MINIMAP2 not found, run test/extensive.sh once to install it"
 
 # run <name> <format> <gran> <target> <layers> [slorado options]: basecall, align and score one fake-quant setting.
-# An option model=<dir> replaces <model> for this run.
+# An option model=<dir> replaces <model> for this run; rot=<dir> sets FQ_ROT (rotation, see fq_rot.py);
+# env=<file> exports the FQ_* settings in that file (fq.env of an fq_quarot.py model) after the others.
 run() {
-    local name=$1 format=$2 gran=$3 target=$4 layers=$5 opts= model=$MODEL w
+    local name=$1 format=$2 gran=$3 target=$4 layers=$5 opts= model=$MODEL rot= envf= w
     for w in $6; do
         case $w in
             model=*) model=${w#model=} ;;
+            rot=*)   rot=${w#rot=} ;;
+            env=*)   envf=${w#env=} ;;
             *)       opts="$opts $w" ;;
         esac
     done
@@ -64,6 +74,9 @@ run() {
 
     # 1. basecall
     export FQ_FORMAT=$format FQ_GRAN=$gran FQ_TARGET=$target FQ_LAYERS=$layers
+    if [ -n "$rot" ]; then export FQ_ROT=$rot; else unset FQ_ROT; fi
+    unset FQ_ROT_W
+    if [ -n "$envf" ]; then set -a; . $envf; set +a; rot=${FQ_ROT:-}; fi
     $SLORADO basecaller -x cuda:$GPU $opts -o $dir/reads.fastq $model $READS \
         < /dev/null 2> $dir/slorado.log || die "slorado failed, see $dir/slorado.log"
 
@@ -76,8 +89,8 @@ run() {
 
     # 4. run settings
     local n_reads=$(( $(wc -l < $dir/reads.fastq) / 4 ))
-    printf "format\tlayers\tgran\ttarget\tn_reads\topts\tgran_w\tmodel\n" > $dir/info.tsv
-    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" $format "$layers" $gran $target $n_reads "${opts:-none}" ${FQ_GRAN_W:-$gran} $model >> $dir/info.tsv
+    printf "format\tlayers\tgran\ttarget\tn_reads\topts\tgran_w\tmodel\trot\n" > $dir/info.tsv
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" $format "$layers" $gran $target $n_reads "${opts:-none}" ${FQ_GRAN_W:-$gran} $model ${rot:-none} >> $dir/info.tsv
 
     # identity.tsv is written last, so a run that was cut off is redone next time
     mv $dir/identity.tsv.tmp $dir/identity.tsv
@@ -186,6 +199,36 @@ runs_gptq() {
     done
 }
 
+# QuaRot: RTN weights and activations as rtn, after rotating both by the matrices in $QUAROT_DIR/<kind>.
+# The slow tx3 runs come first so they spread over the GPUs.
+runs_quarot() {
+    [ -n "$QUAROT_DIR" ] || die "set QUAROT_DIR for mode quarot"
+    echo "none none row wa *"
+    for l in "tx3 tx*.qkv_proj,tx*.up_proj,tx*.down_proj" \
+             "tx_qkv_proj tx*.qkv_proj" "tx_up_proj tx*.up_proj" "tx_down_proj tx*.down_proj"; do
+        for f in ${QUAROT_FORMATS:-mxfp4}; do
+            for r in ${QUAROT_ROTS:-block32}; do
+                set -- $l
+                [ -s "$QUAROT_DIR/$r/R_512.f32" ] || die "missing rotation $QUAROT_DIR/$r"
+                g=row; case $f in mx*) g=block32 ;; esac
+                echo "${f}_rot${r}__$1_wa $f $g wa $2 rot=$QUAROT_DIR/$r"
+            done
+        done
+    done
+}
+
+# fq_quarot.py models: one run per dir in PTQ_MODELS, with its fq.env settings (format and layers from there too)
+runs_ptq() {
+    [ -n "$PTQ_MODELS" ] || die "set PTQ_MODELS for mode ptq"
+    echo "none none row wa *"
+    for d in $PTQ_MODELS; do
+        [ -s $d/fq.env ] || die "missing $d/fq.env"
+        f=$(sed -n 's/^FQ_FORMAT=//p' $d/fq.env); l=$(sed -n 's/^FQ_LAYERS=//p' $d/fq.env)
+        g=row; case $f in mx*) g=block32 ;; esac
+        echo "$(basename $d) $f $g a $l model=$d/model env=$d/fq.env"
+    done
+}
+
 # GPU batch size sweep: per-tensor activation scales are taken over all chunks in the GPU batch, so they
 # (and the output) depend on -C. fp16 and per-row fp8_e4m3 are controls; none_C512_rep measures run-to-run noise.
 runs_batch() {
@@ -207,10 +250,15 @@ case $MODE in
     w8a8)  RUNS=$(runs_w8a8) ;;
     rtn)   RUNS=$(runs_rtn) ;;
     gptq)  RUNS=$(runs_gptq) ;;
+    quarot) RUNS=$(runs_quarot) ;;
+    ptq)   RUNS=$(runs_ptq) ;;
     wa)    RUNS=$(runs_wa); export FQ_GRAN_W=row ;;
-    *)     die "mode must be all, layer, batch, wa, w8a8, rtn or gptq, got '$MODE'" ;;
+    *)     die "mode must be all, layer, batch, wa, w8a8, rtn, gptq, quarot or ptq, got '$MODE'" ;;
 esac
 
+if [ -n "$FQ_SWEEP_ONLY" ]; then
+    RUNS=$(echo "$RUNS" | grep -E "$FQ_SWEEP_ONLY") || die "no run matches FQ_SWEEP_ONLY='$FQ_SWEEP_ONLY'"
+fi
 echo "$(echo "$RUNS" | wc -l) runs in total; this is cuda:$GPU, doing every ${N_GPUS}th starting at run $GPU"
 i=0
 while read -r name format gran target layers opts; do

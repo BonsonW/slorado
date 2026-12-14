@@ -171,6 +171,7 @@ def main():
     parser.add_argument('--bw', type=float, default=None, help='KDE bandwidth (default: Scott\'s rule)')
     parser.add_argument('--sample', type=int, default=200000,
                         help='Max points to use for KDE (stats always use all; default: 200000)')
+    parser.add_argument('--title', default='Read identity score distribution', help='Plot title')
     args = parser.parse_args()
 
     labels = args.labels or [os.path.basename(p) for p in args.inputs]
@@ -217,7 +218,7 @@ def main():
 
     ax.set_xlabel('Identity score (matches / alignment block length)')
     ax.set_ylabel('Density')
-    ax.set_title('Read identity score distribution')
+    ax.set_title(args.title)
     ax.set_xlim(args.xlim)
     ax.legend(fontsize=8)
     plt.tight_layout()

@@ -37,6 +37,7 @@ ap.add_argument('--labels', nargs='+')
 ap.add_argument('--out', required=True)
 ap.add_argument('--xlim', nargs=2, type=float, default=[0.0, 1.0])
 ap.add_argument('--bin', type=float, default=0.005)
+ap.add_argument('--title', default='Read identity score distribution')
 a = ap.parse_args()
 labels = a.labels or [os.path.basename(p) for p in a.inputs]
 
@@ -54,7 +55,7 @@ for i, (p, label) in enumerate(zip(a.inputs, labels)):
 
 ax.set_xlabel('Identity score (matches / alignment block length)')
 ax.set_ylabel('Alignments')
-ax.set_title('Read identity score distribution')
+ax.set_title(a.title)
 ax.set_xlim(lo, hi)
 ax.legend(fontsize=8)
 plt.tight_layout()

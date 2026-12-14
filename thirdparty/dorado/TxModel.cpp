@@ -35,7 +35,15 @@ using Slice = torch::indexing::Slice;
 //   FQ_GRAN    scale granularity. fp8 formats: row (default) | tensor | g<N>, e.g. g128.
 //              MX formats: block32 (default, and the only value)
 //   FQ_GRAN_W, FQ_GRAN_A  same values, override FQ_GRAN for weights / activations only
-//   FQ_CALIB   <dir>: dump calibration statistics of the layer inputs for GPTQ (see fq_calib_add below)
+//   FQ_CALIB   <dir>: dump calibration statistics of the layer inputs for GPTQ / SmoothQuant (see fq_calib_add below)
+//   FQ_CALIB_ROT <dir>: with FQ_CALIB, also record the per-channel absmax of the inputs rotated by <dir>/R_<in>.f32
+//   FQ_ROT     <dir>: input transform before fake quant (see fq_rot below). For every selected layer, the input x is
+//              multiplied along the reduction dim by A = <dir>/<layer>.a.f32, or the shared <dir>/R_<in>.f32 if there
+//              is no per-layer file, and the weight W by B = <dir>/<layer>.w.f32, or R_<in>.f32. With A B^T = I
+//              (e.g. B = A for an orthogonal rotation R) x W^T = (x A)(W B)^T is unchanged and only the quantisation
+//              error differs. Written by test/scripts/fq_quarot.py. Applied even with FQ_FORMAT=none (a check) or
+//              FQ_TARGET=a/w: the product is only preserved if both sides are transformed.
+//   FQ_ROT_W   0: do not transform weights (they are already transformed in the model, as fq_quarot.py saves them)
 // fp8 formats use one absmax scale per row (per-token for activations, per-output-channel for
 // weights), per tensor (dynamic, so activation scales depend on the whole batch), or per group of N
 // along the reduction dim. MX formats follow OCP MX v1.0: one shared E8M0 scale per block of 32 along
@@ -103,14 +111,44 @@ static const fq_cfg_t &fq_cfg() {
     return cfg;
 }
 
+// FQ_ROT / FQ_CALIB_ROT: input transforms, fp32 [n, n] row-major files, loaded on first use (one copy per device).
+// fq_matrix(dir, name, kind, n, device) returns <dir>/<name>.<kind>.f32 if that file exists (a per-layer matrix,
+// kind "a" for the activation side, "w" for the weight side), else the shared <dir>/R_<n>.f32.
+static at::Tensor fq_matrix(const std::string &dir, const std::string &name, const char *kind, int64_t n,
+                            const at::Device &device) {
+    static std::mutex mtx;
+    static std::map<std::string, at::Tensor> cache;  // key: path + device
+    std::string path = dir + "/" + name + "." + kind + ".f32";
+    bool per_layer = true;
+    if (FILE *f = fopen(path.c_str(), "rb")) fclose(f);
+    else { path = dir + "/R_" + std::to_string(n) + ".f32"; per_layer = false; }
+    static bool logged_per_layer = false;
+    std::lock_guard<std::mutex> lock(mtx);
+    auto &m = cache[path + "@" + device.str()];
+    if (!m.defined()) {
+        FILE *fp = fopen(path.c_str(), "rb");
+        if (!fp) { ERROR("cannot open %s", path.c_str()); exit(EXIT_FAILURE); }
+        auto h = torch::empty({n, n}, torch::kFloat);
+        if (fread(h.data_ptr(), sizeof(float), n * n, fp) != (size_t)(n * n)) { ERROR("short read %s", path.c_str()); exit(EXIT_FAILURE); }
+        fclose(fp);
+        m = h.to(device);
+        if (!per_layer) {
+            INFO("fake quant: matrix %s on %s", path.c_str(), device.str().c_str());
+        } else if (!logged_per_layer) { INFO("fake quant: per-layer matrices from %s (first: %s) on %s", dir.c_str(), path.c_str(), device.str().c_str()); logged_per_layer = true; }
+    }
+    return m;
+}
+
 // Calibration dump for GPTQ / SmoothQuant: FQ_CALIB=<dir> accumulates, for the input of every linear layer
 // that goes through fq(), H = X^T X (fp32 per batch, summed in fp64), the per-channel absmax and the number of
 // rows (tokens) of X, where X is the input flattened to [tokens, in_features]. Taken before any fake quant, so
 // run it with FQ_FORMAT unset to get fp16 statistics. Written at exit to <dir>/<layer>.H.f64 (in x in, row
 // major), <dir>/<layer>.amax.f32 (in) and one line "<layer> <in> <tokens>" per layer in <dir>/index.tsv.
+// With FQ_CALIB_ROT=<rot dir> also <dir>/<layer>.amax_rot.f32: the per-channel absmax of X R, R = <rot dir>/R_<in>.f32
+// (for SmoothQuant after rotation). Statistics only: the forward pass is not rotated.
 // The last GPU batch may be padded with zero chunks: they add rows to the token count but nothing to H/amax.
 struct fq_calib_t {
-    at::Tensor H, amax;  // CPU, fp64 / fp32
+    at::Tensor H, amax, amax_rot;  // CPU, fp64 / fp32 / fp32
     int64_t n = 0;
 };
 static std::mutex fq_calib_mtx;
@@ -121,20 +159,26 @@ static const char *fq_calib_dir() {
     return d;
 }
 
+static const char *fq_calib_rot_dir() {
+    static const char *d = getenv("FQ_CALIB_ROT");
+    return d;
+}
+
 static void fq_calib_write() {
     const std::string dir = fq_calib_dir();
     FILE *idx = fopen((dir + "/index.tsv").c_str(), "w");
     if (!idx) { ERROR("cannot write %s/index.tsv", dir.c_str()); return; }
     for (const auto &kv : *fq_calib_acc) {
         const auto &c = kv.second;
-        const auto H = c.H.contiguous(), amax = c.amax.contiguous();
-        for (const auto &f : {std::make_pair(std::string(".H.f64"), H), std::make_pair(std::string(".amax.f32"), amax)}) {
+        std::vector<std::pair<std::string, at::Tensor>> files = {{".H.f64", c.H.contiguous()}, {".amax.f32", c.amax.contiguous()}};
+        if (c.amax_rot.defined()) files.emplace_back(".amax_rot.f32", c.amax_rot.contiguous());
+        for (const auto &f : files) {
             FILE *fp = fopen((dir + "/" + kv.first + f.first).c_str(), "wb");
             if (!fp || fwrite(f.second.data_ptr(), f.second.element_size(), f.second.numel(), fp) != (size_t)f.second.numel())
                 ERROR("cannot write %s/%s%s", dir.c_str(), kv.first.c_str(), f.first.c_str());
             if (fp) fclose(fp);
         }
-        fprintf(idx, "%s\t%ld\t%ld\n", kv.first.c_str(), (long)amax.numel(), (long)c.n);
+        fprintf(idx, "%s\t%ld\t%ld\n", kv.first.c_str(), (long)c.amax.numel(), (long)c.n);
     }
     fclose(idx);
     fprintf(stderr, "fake quant calibration: wrote %zu layers to %s\n", fq_calib_acc->size(), dir.c_str());
@@ -144,6 +188,11 @@ static void fq_calib_add(const std::string &name, const at::Tensor &t) {
     const auto x = t.reshape({-1, t.size(-1)}).to(at::kFloat);
     auto H = at::matmul(x.t(), x).to(at::kCPU, at::kDouble);
     auto amax = std::get<0>(x.abs().max(0)).to(at::kCPU);
+    at::Tensor amax_rot;
+    if (fq_calib_rot_dir()) {
+        const auto R = fq_matrix(fq_calib_rot_dir(), "", "", x.size(-1), x.device());  // always the shared R_<in>
+        amax_rot = std::get<0>(at::matmul(x, R).abs().max(0)).to(at::kCPU);
+    }
     std::lock_guard<std::mutex> lock(fq_calib_mtx);
     if (!fq_calib_acc) {
         fq_calib_acc = new std::map<std::string, fq_calib_t>;
@@ -153,20 +202,47 @@ static void fq_calib_add(const std::string &name, const at::Tensor &t) {
     if (!c.H.defined()) {
         c.H = H;
         c.amax = amax;
+        c.amax_rot = amax_rot;
     } else {
         c.H.add_(H);
         c.amax = at::maximum(c.amax, amax);
+        if (amax_rot.defined()) c.amax_rot = at::maximum(c.amax_rot, amax_rot);
     }
     c.n += x.size(0);
 }
 
-// Returns t fake-quantised if layer `name` is selected for this tensor kind, else t unchanged.
+// FQ_ROT=<dir>: t [.., n] -> t M in fp32, M = fq_matrix(<dir>, layer, "a" or "w", n): a per-layer input transform
+// (e.g. SmoothQuant + rotation, from test/scripts/fq_quarot.py) or the shared rotation R_<n>.f32. fq() quantises
+// that fp32 result directly and casts once to the dtype of t, so the transform adds no extra fp16 rounding to a
+// quantised tensor (with FQ_FORMAT=none it is rounded to fp16 once).
+static const char *fq_rot_dir() {
+    static const char *d = getenv("FQ_ROT");
+    return d;
+}
+
+static bool fq_rot_w() {
+    static const bool r = [] { const char *v = getenv("FQ_ROT_W"); return !(v && strcmp(v, "0") == 0); }();
+    return r;
+}
+
+static at::Tensor fq_rot(const std::string &name, const at::Tensor &t, bool is_weight) {
+    const auto M = fq_matrix(fq_rot_dir(), name, is_weight ? "w" : "a", t.size(-1), t.device());
+    return at::matmul(t.to(at::kFloat), M);
+}
+
+// Returns t fake-quantised (and transformed, with FQ_ROT) if layer `name` is selected for this tensor kind,
+// else t unchanged.
 static at::Tensor fq(const std::string &name, const at::Tensor &t, bool is_weight) {
     const fq_cfg_t &c = fq_cfg();
     if (!is_weight && fq_calib_dir()) fq_calib_add(name, t);
-    if (c.format == "none" || !(is_weight ? c.w : c.a)) return t;
-    for (const auto &pat : c.layers)
-        if (fnmatch(pat.c_str(), name.c_str(), 0) == 0) return fake_quant(t, c.format, is_weight ? c.gran_w : c.gran_a);
+    const bool rot = fq_rot_dir() && (!is_weight || fq_rot_w());
+    const bool q = c.format != "none" && (is_weight ? c.w : c.a);
+    if (!rot && !q) return t;
+    for (const auto &pat : c.layers) {
+        if (fnmatch(pat.c_str(), name.c_str(), 0) != 0) continue;
+        const at::Tensor x = rot ? fq_rot(name, t, is_weight) : t;
+        return (q ? fake_quant(x, c.format, is_weight ? c.gran_w : c.gran_a) : x).to(t.scalar_type());
+    }
     return t;
 }
 
