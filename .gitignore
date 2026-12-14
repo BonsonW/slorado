@@ -57,6 +57,8 @@ build/
 /test/tools
 test/slorado*
 /slorado-*/
+build_asan
+slorado_asan
 
 #Allowed files
 !CMakeLists.txt

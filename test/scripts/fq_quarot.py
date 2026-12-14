@@ -29,7 +29,7 @@ With S = diag(s), smoothing and the rotation combine into one transform per laye
     after  (rotate, then smooth)   A = R S^-1   B = R S      max|x_j| of x R, max|W_j| of W R
 and A B^T = I in both, so (x A)(W B)^T = x W^T. A depends on the layer, so it is saved per layer as
 rot/<layer>.a.f32, which slorado's FQ_ROT uses instead of the shared R_<dim>.f32. The max of x R for "after" comes
-from a calibration dump made with FQ_CALIB_ROT (the same R; checked).
+from the slorado calibration dump (FQ_CALIB=1), taken with the same R (checked).
 
 mxfp4 (OCP MX v1.0, as slorado's fake_quant.h)
 ----------------------------------------------
@@ -70,7 +70,7 @@ import torch
 
 MODEL = '/data/bonwon/dev/slorado/models/dna_r10.4.1_e8.2_400bps_sup@v5.2.0'
 # FQ_CALIB dump (gptq_calib_230339/make_calib_rot32.sh), per layer: <layer>.H.f64 = X^T X of the layer input,
-# <layer>.amax.f32 = per-channel max|X|, <layer>.amax_rot.f32 = per-channel max|X R| (R in rot/, FQ_CALIB_ROT)
+# <layer>.amax.f32 = per-channel max|X|, <layer>.amax_rot.f32 = per-channel max|X R| (R in rot/)
 CALIB = '/data/bonwon/dev/gptq_calib_230339/calib_rot32'
 DEPTH = 18  # transformer blocks
 SEED = 0

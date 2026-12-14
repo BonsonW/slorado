@@ -1,10 +1,14 @@
 #pragma once
 
-// Fake (simulated) quantisation of a tensor along its last (reduction) dim. Formats and scale
-// granularities are listed in TxModel.cpp; also used standalone by scripts/fq_check.cpp (driven by scripts/fq_check.py).
+// Fake (simulated) quantisation of a tensor along its last (reduction) dim: quantise, then dequantise, so the
+// result has the same dtype as the input but only takes values the format can represent. Used by TxModel.cpp.
+//   fp8_e4m3, fp8_e5m2      one scale per row: row absmax / format max (448 or 57344)
+//   mxfp8_e4m3, mxfp8_e5m2, mxfp4
+//                           OCP MX v1.0: one shared power-of-two scale per block of 32 along the row
 //
-// The libraries below are Python-only, so this is a libtorch port of the same arithmetic. scripts/fq_check.py
-// verifies it matches them bit-for-bit (round half to even) at the commits linked here.
+// The reference libraries are Python-only, so this is a libtorch port of the same arithmetic. It was compared
+// against them (commit 7318b1d, "fake quant compared against tensorcast and microsoft microscaling"; the
+// comparison scripts were not committed), with round half to even.
 //
 // MX formats follow the OCP MX v1.0 scheme as implemented in Microsoft microxcaling (commit 7bc4195):
 //   shared scale 2^(floor(log2(block absmax)) - emax_elem), clamped to the e8m0 range:
@@ -34,36 +38,27 @@ static at::Tensor round_minifloat(const at::Tensor &x, int emin, int mbits, floa
     return at::round(x / step).mul_(step).clamp_(-max, max);
 }
 
-// gran: scale granularity. fp8 formats: 0 one scale per row, -1 one per tensor, g > 0 one per group
-// of g along the reduction dim. MX formats have no choice: one shared E8M0 scale per block of 32 along the
-// reduction dim (OCP MX v1.0), and gran must be 32. There is no per-row or per-tensor scale in MX.
-static at::Tensor fake_quant(const at::Tensor &x, const std::string &f, int64_t gran = 0) {
+// format: fp8_e4m3 | fp8_e5m2 | mxfp8_e4m3 | mxfp8_e5m2 | mxfp4
+static at::Tensor fake_quant(const at::Tensor &x, const std::string &format) {
     const int64_t K = x.size(-1);
-    auto x2 = x.reshape({-1, K}).to(at::kFloat);
-    const bool mx = f.rfind("mx", 0) == 0;
-    TORCH_CHECK(!mx || gran == 32, "MX formats only have 32-element block scales, got gran ", gran);
-    if (!mx && gran > 0) {
-        TORCH_CHECK(K % gran == 0, "group size ", gran, " does not divide reduction dim ", K);
-        x2 = x2.reshape({-1, gran});  // each group is a row
-    } else if (!mx && gran < 0) {
-        x2 = x2.reshape({1, -1});  // the whole tensor is one row
-    }
+    const auto rows = x.reshape({-1, K}).to(at::kFloat);
     at::Tensor y;
-    if (f == "fp8_e4m3" || f == "fp8_e5m2") {
-        const bool e4m3 = f == "fp8_e4m3";
-        auto scale = std::get<0>(x2.abs().max(1, true)).div_(e4m3 ? 448.f : 57344.f).clamp_min_(1e-12f);
-        y = (x2 / scale).to(e4m3 ? at::kFloat8_e4m3fn : at::kFloat8_e5m2).to(at::kFloat).mul_(scale);
+    if (format == "fp8_e4m3" || format == "fp8_e5m2") {
+        // one scale per row
+        const bool e4m3 = format == "fp8_e4m3";
+        auto scale = std::get<0>(rows.abs().max(1, true)).div_(e4m3 ? 448.f : 57344.f).clamp_min_(1e-12f);
+        y = (rows / scale).to(e4m3 ? at::kFloat8_e4m3fn : at::kFloat8_e5m2).to(at::kFloat).mul_(scale);
     } else {
+        // one scale per block of 32: 2^(floor(log2(block absmax)) - emax), emax of the element format
         TORCH_CHECK(K % 32 == 0, "MX fake quant needs reduction dim divisible by 32, got ", K);
-        // emax of the element format; shared scale = 2^(floor(log2(block absmax)) - emax)
-        const int emax = f == "mxfp8_e4m3" ? 8 : f == "mxfp8_e5m2" ? 15 : 2;
-        auto xb = x2.view({-1, K / 32, 32});
-        auto amax = std::get<0>(xb.abs().max(-1, true));
+        const int emax = format == "mxfp8_e4m3" ? 8 : format == "mxfp8_e5m2" ? 15 : 2;
+        auto blocks = rows.view({-1, K / 32, 32});
+        auto amax = std::get<0>(blocks.abs().max(-1, true));
         auto scale = at::exp2(at::floor(at::log2(amax)).sub_(emax).clamp_(-127, 127));
-        auto v = xb / scale;
-        if (f == "mxfp8_e4m3")      v = v.clamp_(-448, 448).to(at::kFloat8_e4m3fn).to(at::kFloat);
-        else if (f == "mxfp8_e5m2") v = v.clamp_(-57344, 57344).to(at::kFloat8_e5m2).to(at::kFloat);
-        else                        v = round_minifloat(v, 0, 1, 6.f);  // mxfp4 (e2m1)
+        auto v = blocks / scale;
+        if (format == "mxfp8_e4m3")      v = v.clamp_(-448, 448).to(at::kFloat8_e4m3fn).to(at::kFloat);
+        else if (format == "mxfp8_e5m2") v = v.clamp_(-57344, 57344).to(at::kFloat8_e5m2).to(at::kFloat);
+        else                             v = round_minifloat(v, 0, 1, 6.f);  // mxfp4 (e2m1)
         y = v.mul_(scale).view({-1, K});
     }
     return y.reshape(x.sizes()).to(x.dtype());
