@@ -35,7 +35,7 @@ using Slice = torch::indexing::Slice;
 //   FQ_FORMAT  none (default) | fp8_e4m3 | fp8_e5m2 | mxfp8_e4m3 | mxfp8_e5m2 | mxfp4
 //   FQ_LAYERS  comma-separated glob patterns for the layer names (default "*"), e.g. "tx*.up_proj,tx*.down_proj"
 //   FQ_TARGET  wa (default) | w | a: quantise weights and/or activations
-//   FQ_ROT     <dir>: input transform before fake quant (see fq_transform). For every selected layer the input x is
+//   FQ_ROT     <dir>: input transform before fake quant (see fq_matrix). For every selected layer the input x is
 //              multiplied along the reduction dim by A = <dir>/<layer>.a.f32, or the shared <dir>/R_<in>.f32 if
 //              there is no per-layer file, and the weight W by B = <dir>/<layer>.w.f32, or R_<in>.f32. With
 //              A B^T = I (e.g. A = B = R for a rotation) x W^T = (x A)(W B)^T is unchanged and only the quantisation
@@ -82,11 +82,13 @@ static const fq_cfg_t &fq_cfg() {
     return cfg;
 }
 
-// Loads an input transform matrix, fp32 [n, n] row major, once per file: <dir>/<layer>.<kind>.f32
-// if it exists (a per-layer matrix; kind "a" for activations, "w" for weights), else the shared <dir>/R_<n>.f32.
+// Input transforms are block diagonal with 32 x 32 blocks (the block32 rotation, also with SmoothQuant scales):
+// one block per 32-channel MX block. A file holds only the blocks, fp32 [n / 32, 32, 32] row major, written by
+// test/scripts/fq_quarot.py. Loaded once per file: <dir>/<layer>.<kind>.f32 if it exists (a per-layer transform;
+// kind "a" for activations, "w" for weights), else the shared rotation <dir>/R_<n>.f32.
 static at::Tensor fq_matrix(const std::string &dir, const std::string &layer, const char *kind, int64_t n,
                             const at::Device &device) {
-    static std::map<std::string, at::Tensor> cache;  // path -> matrix (on the one device)
+    static std::map<std::string, at::Tensor> cache;  // path -> blocks (on the one device)
     static bool logged_per_layer = false;
 
     std::string path = dir + "/" + layer + "." + kind + ".f32";
@@ -95,22 +97,32 @@ static at::Tensor fq_matrix(const std::string &dir, const std::string &layer, co
 
     auto &m = cache[path];
     if (!m.defined()) {
-        auto h = torch::empty({n, n}, torch::kFloat);
+        auto blocks = torch::empty({n / 32, 32, 32}, torch::kFloat);
         FILE *fp = fopen(path.c_str(), "rb");
-        if (!fp || fread(h.data_ptr(), sizeof(float), n * n, fp) != (size_t)(n * n)) {
-            ERROR("cannot read %s", path.c_str());
+        const size_t count = blocks.numel();
+        // exactly n / 32 blocks: also rejects an old dense [n, n] file
+        if (!fp || fread(blocks.data_ptr(), sizeof(float), count, fp) != count || fgetc(fp) != EOF) {
+            ERROR("cannot read %s as %ld blocks of 32 x 32 floats", path.c_str(), (long)(n / 32));
             exit(EXIT_FAILURE);
         }
         fclose(fp);
-        m = h.to(device);
+        m = blocks.to(device);
         if (!per_layer) {
-            INFO("fake quant: matrix %s on %s", path.c_str(), device.str().c_str());
+            INFO("fake quant: transform %s on %s", path.c_str(), device.str().c_str());
         } else if (!logged_per_layer) {
-            INFO("fake quant: per-layer matrices from %s on %s", dir.c_str(), device.str().c_str());
+            INFO("fake quant: per-layer transforms from %s on %s", dir.c_str(), device.str().c_str());
             logged_per_layer = true;
         }
     }
     return m;
+}
+
+// x [.., n] (fp32) -> x M: each 32-channel block of x times its 32 x 32 block of M, as one batched multiply.
+// test/scripts/fq_quarot.py computes it the same way (apply_transform).
+static at::Tensor fq_apply(const at::Tensor &x, const at::Tensor &blocks) {
+    const int64_t nb = blocks.size(0);
+    const auto xb = x.reshape({-1, nb, 32}).transpose(0, 1);  // [nb, tokens, 32]
+    return at::bmm(xb, blocks).transpose(0, 1).reshape(x.sizes());
 }
 
 // Calibration dump for GPTQ / SmoothQuant (FQ_CALIB=1). For the input X [tokens, in] of every linear layer that
@@ -159,7 +171,7 @@ static void fq_calib_add(const std::string &name, const at::Tensor &t) {
     const auto R = fq_matrix(CALIB_ROT_DIR, "", "", x.size(-1), x.device());  // always the shared R_<in>
     const auto H = at::matmul(x.t(), x).to(at::kCPU, at::kDouble);
     const auto amax = std::get<0>(x.abs().max(0)).to(at::kCPU);
-    const auto amax_rot = std::get<0>(at::matmul(x, R).abs().max(0)).to(at::kCPU);
+    const auto amax_rot = std::get<0>(fq_apply(x, R).abs().max(0)).to(at::kCPU);
 
     // add them to the totals
     if (calib.empty()) std::atexit(fq_calib_write);  // first call: write everything at exit
@@ -179,7 +191,7 @@ static void fq_calib_add(const std::string &name, const at::Tensor &t) {
 // rounding to a quantised tensor (with FQ_FORMAT=none it is rounded to fp16 once).
 static at::Tensor fq_transform(const std::string &name, const at::Tensor &t, bool is_weight) {
     const auto M = fq_matrix(fq_cfg().rot_dir, name, is_weight ? "w" : "a", t.size(-1), t.device());
-    return at::matmul(t.to(at::kFloat), M);
+    return fq_apply(t.to(at::kFloat), M);
 }
 
 // Called on the input (is_weight false) and weight (true) of every quantisable linear layer: returns t

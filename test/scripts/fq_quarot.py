@@ -9,7 +9,9 @@ A linear layer computes y = x W^T (x: input [tokens, dim], W: weight [out, dim])
     y = x W^T = (x R)(W R)^T
 
 Quantising x R and W R instead of x and W gives a smaller error: R spreads outlier channels over the others.
-R here is block diagonal: one 32 x 32 randomised Hadamard per mxfp4 block of 32 input channels.
+R here is block diagonal: one 32 x 32 randomised Hadamard per mxfp4 block of 32 input channels. So are all the
+transforms below, and they are kept as their blocks only, [dim / 32, 32, 32] (files too), and applied block by
+block (apply_transform, the same batched multiply as slorado's fq_apply).
 
 The two sides are rotated in different places:
   weights      here, offline: W R is computed, quantised (RTN, or GPTQ with --gptq) and saved in a model copy
@@ -47,7 +49,7 @@ With H = I there is nothing to spread the error along and GPTQ is exactly RTN (c
 
 Checks (stops with CHECK FAILED if one fails)
 ---------------------------------------------
-  1. R R^T = I, and transforming both sides leaves a layer output unchanged (random x); with --smooth after,
+  1. R R^T = I (each block), and transforming both sides leaves a layer output unchanged (random x); with --smooth after,
      the calibration's R is this R
   2. every saved fp16 weight is on the mxfp4 grid (slorado does not re-quantise it, so it would go unnoticed)
   3. with --gptq: GPTQ with H = I gives exactly RTN
@@ -91,15 +93,23 @@ def fail(msg):
 # --- rotation --------------------------------------------------------------------------------------------
 
 def make_rotation(dim, rng):
-    """dim x dim block-diagonal rotation: random signs, then a 32 x 32 Hadamard on each block of 32 channels."""
+    """Blocks [dim / 32, 32, 32] of the dim x dim block-diagonal rotation: random signs, then a 32 x 32 Hadamard on
+    each block of 32 channels."""
     hadamard = np.array([[1.0]])
     while hadamard.shape[0] < 32:
         hadamard = np.block([[hadamard, hadamard], [hadamard, -hadamard]])  # Sylvester Hadamard, 32 x 32, entries +-1
     hadamard /= np.sqrt(32)  # orthonormal
-    block_diag = np.kron(np.eye(dim // 32), hadamard)  # the same 32 x 32 block repeated down the diagonal
-    signs = rng.choice([-1.0, 1.0], dim)
-    # diag(signs) . block_diag: x R flips the sign of each channel, then mixes each block of 32 channels
-    return signs[:, None] * block_diag
+    signs = rng.choice([-1.0, 1.0], dim).reshape(dim // 32, 32, 1)
+    # block b = diag(signs of its 32 channels) . hadamard: x R flips the sign of each channel, then mixes each block
+    return signs * hadamard
+
+
+def apply_transform(x, blocks):
+    """x [.., dim] times the block-diagonal transform: each 32-channel block of x times its 32 x 32 block, as one
+    batched multiply, exactly as slorado's fq_apply."""
+    nb = blocks.shape[0]
+    xb = x.reshape(-1, nb, 32).transpose(0, 1)  # [nb, rows, 32]
+    return torch.bmm(xb, blocks).transpose(0, 1).reshape(x.shape)
 
 
 # --- SmoothQuant -----------------------------------------------------------------------------------------
@@ -119,15 +129,16 @@ def input_transform(name, W, rotation, smooth, alpha):
         w_max = W.abs().amax(0)  # per input channel, over the output rows
     else:
         act_max = np.fromfile(f'{CALIB}/{name}.amax_rot.f32', dtype=np.float32)
-        w_max = (W @ rotation).abs().amax(0)
+        w_max = apply_transform(W, rotation).abs().amax(0)
     act_max = torch.from_numpy(act_max).to(DEV)
     assert act_max.shape == (dim,)
     # one SmoothQuant scale per input channel: x is divided by it, W multiplied
     smooth_scales = (act_max.pow(alpha) / w_max.clamp(min=1e-5).pow(1 - alpha)).clamp(min=1e-5)
-    if smooth == 'before':  # S^-1 R, S R: scale the rows of the rotation
-        return rotation / smooth_scales[:, None], rotation * smooth_scales[:, None]
-    # R S^-1, R S: scale the columns of the rotation
-    return rotation / smooth_scales[None, :], rotation * smooth_scales[None, :]
+    s = smooth_scales.view(dim // 32, 32)
+    if smooth == 'before':  # S^-1 R, S R: scale the rows of each rotation block
+        return rotation / s[:, :, None], rotation * s[:, :, None]
+    # R S^-1, R S: scale the columns of each rotation block
+    return rotation / s[:, None, :], rotation * s[:, None, :]
 
 
 # --- mxfp4 ------------------------------------------------------------------------------------------------
@@ -238,15 +249,16 @@ def main():
     # can be optimised into kernel later
     os.makedirs(f'{out}/rot')
     rng = np.random.default_rng(SEED)
-    R = {}
+    R = {}  # dim -> rotation blocks [dim / 32, 32, 32]
     for dim in (512, 2048):
         r = make_rotation(dim, rng).astype(np.float32)
         r.tofile(f'{out}/rot/R_{dim}.f32')
         R[dim] = torch.from_numpy(r).to(DEV)
-        err = (R[dim].double() @ R[dim].double().T - torch.eye(dim, device=DEV, dtype=torch.float64)).abs().max().item()
+        rd = R[dim].double()
+        err = (rd @ rd.transpose(1, 2) - torch.eye(32, device=DEV, dtype=torch.float64)).abs().max().item()
         if err > 1e-5:  # check 1
             fail(f'R_{dim} is not orthogonal: max |R R^T - I| = {err:.1e}')
-        if a.smooth == 'after' and not np.array_equal(r, np.fromfile(f'{CALIB}/rot/R_{dim}.f32', dtype=np.float32).reshape(dim, dim)):
+        if a.smooth == 'after' and not np.array_equal(r, np.fromfile(f'{CALIB}/rot/R_{dim}.f32', dtype=np.float32).reshape(r.shape)):
             fail(f'R_{dim} is not the rotation the calibration max|x R| was taken with ({CALIB}/rot)')
 
     # 2. every layer: transform the weight (rotate, and smooth with --smooth), quantise it
@@ -262,12 +274,12 @@ def main():
                 act_transform.cpu().numpy().tofile(f'{out}/rot/{name}.a.f32')
                 weight_transforms[name] = weight_transform
 
-            Wt = W @ weight_transform  # transform the weight's input dim (fp32, as slorado would)
+            Wt = apply_transform(W, weight_transform)  # transform the weight's input dim (fp32, as slorado would)
             scales = mxfp4_scales(Wt)  # from the transformed weight, one per row and 32 columns
             rtn = mxfp4_quantise(Wt, scales)
             if a.gptq:
                 H = torch.from_numpy(np.fromfile(f'{CALIB}/{name}.H.f64').reshape(dim, dim)).to(DEV)
-                act_f64 = act_transform.double()
+                act_f64 = torch.block_diag(*act_transform.double())  # the full dim x dim A
                 Q = gptq(Wt, act_f64.T @ H @ act_f64)  # Hessian of the transformed input x A
                 if not torch.equal(gptq(Wt, torch.eye(dim, device=DEV, dtype=torch.float64)), rtn):
                     fail(f'{name}: GPTQ with H = I is not RTN')  # check 3
@@ -275,7 +287,7 @@ def main():
                 Q = rtn
 
             x = torch.randn(64, dim, device=DEV)  # check 1: same output with both sides transformed
-            rel = ((x @ act_transform) @ Wt.T - x @ W.T).norm() / (x @ W.T).norm()
+            rel = (apply_transform(x, act_transform) @ Wt.T - x @ W.T).norm() / (x @ W.T).norm()
             if rel > 1e-4:
                 fail(f'{name}: the transform changes the output (relative error {rel:.1e})')
 
