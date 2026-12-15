@@ -42,16 +42,21 @@ using Slice = torch::indexing::Slice;
 //              error differs. Written by test/scripts/fq_quarot.py. Applied even with FQ_FORMAT=none (a check) or
 //              FQ_TARGET=a/w: the product is only preserved if both sides are transformed.
 //   FQ_ROT_W   0: do not transform weights (already transformed in the model, as fq_quarot.py saves them)
-//   FQ_CALIB   1: dump calibration statistics of the layer inputs for GPTQ / SmoothQuant (see fq_calib_add)
+//   FQ_CALIB   <dir>: dump the input of the transformer stack, every batch, to <dir>/tx_input.f16 (see
+//              fq_calib_dump_input): the calibration input that test/scripts/fq_quarot.py runs block by block
+//   FQ_TXDUMP  <dir>: dump the input of every transformer block, and the output of the last, for the first batch
+//              to <dir>/tx_blocks.f16 (see TxEncoderStackImpl::forward): to test test/scripts/tx_model.py, and
+//              with the settings above fq_quarot.py's quantised blocks, against slorado
 // With any of these on, slorado must run on one device (e.g. -x cuda:0; fq() stops otherwise): there is then one
-// runner thread, so the matrix cache and the calibration totals below need no locks. Sweeps run one slorado per GPU.
+// runner thread, so the matrix cache and the dump files below need no locks. Sweeps run one slorado per GPU.
 struct fq_cfg_t {
     std::string format = "none";
     std::vector<std::string> layers{"*"};
     bool w = true, a = true;        // FQ_TARGET
     std::string rot_dir;            // FQ_ROT, empty = no transform
     bool rot_w = true;              // FQ_ROT_W
-    bool calib = false;             // FQ_CALIB
+    std::string calib_dir;          // FQ_CALIB, empty = no calibration dump
+    std::string txdump_dir;         // FQ_TXDUMP, empty = no block dump
 };
 
 static const fq_cfg_t &fq_cfg() {
@@ -66,7 +71,8 @@ static const fq_cfg_t &fq_cfg() {
         if (const char *v = getenv("FQ_TARGET")) c.w = strchr(v, 'w'), c.a = strchr(v, 'a');
         if (const char *v = getenv("FQ_ROT")) c.rot_dir = v;
         if (const char *v = getenv("FQ_ROT_W")) c.rot_w = strcmp(v, "0") != 0;
-        if (const char *v = getenv("FQ_CALIB")) c.calib = strcmp(v, "1") == 0;
+        if (const char *v = getenv("FQ_CALIB")) c.calib_dir = v;
+        if (const char *v = getenv("FQ_TXDUMP")) c.txdump_dir = v;
 
         const std::vector<std::string> formats = {"none", "fp8_e4m3", "fp8_e5m2", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4"};
         if (std::find(formats.begin(), formats.end(), c.format) == formats.end()) {
@@ -125,26 +131,6 @@ static at::Tensor fq_apply(const at::Tensor &x, const at::Tensor &blocks) {
     return at::bmm(xb, blocks).transpose(0, 1).reshape(x.sizes());
 }
 
-// Calibration dump for GPTQ / SmoothQuant (FQ_CALIB=1). For the input X [tokens, in] of every linear layer that
-// goes through fq(), accumulated over the whole run, per layer:
-//   H = X^T X               (fp32 per batch, summed in fp64)       -> <layer>.H.f64        [in x in]
-//   max|X| per channel                                             -> <layer>.amax.f32     [in]
-//   max|X R| per channel    (R = CALIB_ROT_DIR/R_<in>.f32, for     -> <layer>.amax_rot.f32 [in]
-//                            SmoothQuant after rotation; statistics only, the forward pass is not rotated)
-//   tokens                                                         -> index.tsv: "<layer> <in> <tokens>"
-// written to CALIB_DIR when slorado exits. Taken before any fake quant, so run it with FQ_FORMAT unset.
-// The last GPU batch may be padded with zero chunks: they add tokens but nothing to H or the maxima.
-static const std::string CALIB_DIR = "/data/bonwon/dev/gptq_calib_230339/calib_rot32";
-static const std::string CALIB_ROT_DIR = CALIB_DIR + "/rot";
-
-struct fq_calib_t {
-    at::Tensor H, amax, amax_rot;  // CPU: fp64, fp32, fp32
-    int64_t tokens = 0;
-};
-// layer name -> statistics so far (one device, so one thread: no lock; also keeps the fp64 sums in a fixed
-// order, so the dump is reproducible)
-static std::map<std::string, fq_calib_t> calib;
-
 static void write_tensor(const std::string &path, const at::Tensor &t) {
     const auto c = t.contiguous();
     FILE *fp = fopen(path.c_str(), "wb");
@@ -152,38 +138,17 @@ static void write_tensor(const std::string &path, const at::Tensor &t) {
     if (fp) fclose(fp);
 }
 
-static void fq_calib_write() {
-    FILE *index = fopen((CALIB_DIR + "/index.tsv").c_str(), "w");
-    if (!index) { ERROR("cannot write %s/index.tsv", CALIB_DIR.c_str()); return; }
-    for (const auto &[name, c] : calib) {
-        write_tensor(CALIB_DIR + "/" + name + ".H.f64", c.H);
-        write_tensor(CALIB_DIR + "/" + name + ".amax.f32", c.amax);
-        write_tensor(CALIB_DIR + "/" + name + ".amax_rot.f32", c.amax_rot);
-        fprintf(index, "%s\t%ld\t%ld\n", name.c_str(), (long)c.amax.numel(), (long)c.tokens);
+// FQ_CALIB: appends the transformer stack input h [N, T, C], in fp16, to <dir>/tx_input.f16 (chunks in run order;
+// the last GPU batch may be padded with zero chunks)
+static void fq_calib_dump_input(const at::Tensor &h) {
+    const std::string &dir = fq_cfg().calib_dir;
+    static FILE *fp = fopen((dir + "/tx_input.f16").c_str(), "wb");
+    const auto c = h.to(at::kCPU, at::kHalf).contiguous();
+    if (!fp || fwrite(c.data_ptr(), c.element_size(), c.numel(), fp) != (size_t)c.numel()) {
+        ERROR("cannot write %s/tx_input.f16", dir.c_str());
+        std::_Exit(EXIT_FAILURE);
     }
-    fclose(index);
-    fprintf(stderr, "fake quant calibration: wrote %zu layers to %s\n", calib.size(), CALIB_DIR.c_str());
-}
-
-static void fq_calib_add(const std::string &name, const at::Tensor &t) {
-    // this batch's statistics, on the GPU
-    const auto x = t.reshape({-1, t.size(-1)}).to(at::kFloat);
-    const auto R = fq_matrix(CALIB_ROT_DIR, "", "", x.size(-1), x.device());  // always the shared R_<in>
-    const auto H = at::matmul(x.t(), x).to(at::kCPU, at::kDouble);
-    const auto amax = std::get<0>(x.abs().max(0)).to(at::kCPU);
-    const auto amax_rot = std::get<0>(fq_apply(x, R).abs().max(0)).to(at::kCPU);
-
-    // add them to the totals
-    if (calib.empty()) std::atexit(fq_calib_write);  // first call: write everything at exit
-    auto &c = calib[name];
-    if (c.tokens == 0) {
-        c.H = H, c.amax = amax, c.amax_rot = amax_rot;
-    } else {
-        c.H.add_(H);
-        c.amax = at::maximum(c.amax, amax);
-        c.amax_rot = at::maximum(c.amax_rot, amax_rot);
-    }
-    c.tokens += x.size(0);
+    fflush(fp);
 }
 
 // FQ_ROT: t [.., n] -> t M in fp32, M the layer's activation ("a") or weight ("w") transform, or the shared R_<n>.
@@ -198,17 +163,15 @@ static at::Tensor fq_transform(const std::string &name, const at::Tensor &t, boo
 // transformed and/or fake-quantised if the settings select this layer and tensor kind, else t unchanged.
 static at::Tensor fq(const std::string &name, const at::Tensor &t, bool is_weight) {
     const fq_cfg_t &c = fq_cfg();
-    if (c.format == "none" && c.rot_dir.empty() && !c.calib) return t;  // fake quant off: plain slorado
+    if (c.format == "none" && c.rot_dir.empty()) return t;  // fake quant off: plain slorado
 
     // one device only (slorado runs one runner thread per device, and nothing here is locked)
     static const at::Device device = t.device();
     if (t.device() != device) {
         ERROR("fake quant (FQ_*) needs a single device, got %s and %s: run e.g. -x cuda:0",
               device.str().c_str(), t.device().str().c_str());
-        std::_Exit(EXIT_FAILURE);  // skips atexit handlers, so FQ_CALIB=1 writes no partial dump over CALIB_DIR
+        std::_Exit(EXIT_FAILURE);
     }
-
-    if (!is_weight && c.calib) fq_calib_add(name, t);
 
     const bool transform = !c.rot_dir.empty() && (!is_weight || c.rot_w);
     const bool quantise = c.format != "none" && (is_weight ? c.w : c.a);
@@ -638,7 +601,18 @@ TxEncoderStackImpl::TxEncoderStackImpl(const TxEncoderParams &params, const torc
 };
 
 torch::Tensor TxEncoderStackImpl::forward(const torch::Tensor &x) {
-    return stack->forward(x);
+    static bool dumped = false;
+    if (fq_cfg().txdump_dir.empty() || dumped) return stack->forward(x);
+
+    // FQ_TXDUMP: the first batch block by block, every block's input and the last block's output
+    // -> <dir>/tx_blocks.f16, fp16 [depth + 1, N, T, C] (N = slorado -C)
+    dumped = true;
+    std::vector<at::Tensor> h{x};
+    for (auto &block : *stack) h.push_back(block.forward<torch::Tensor>(h.back()));
+    write_tensor(fq_cfg().txdump_dir + "/tx_blocks.f16", at::stack(h).to(at::kCPU, at::kHalf));
+    INFO("fake quant: wrote %zu block inputs/outputs of %ld chunks to %s/tx_blocks.f16", h.size(), (long)x.size(0),
+         fq_cfg().txdump_dir.c_str());
+    return h.back();
 }
 
 LinearUpsampleImpl::LinearUpsampleImpl(const EncoderUpsampleParams &params) : scale_factor(params.scale_factor) {
@@ -684,7 +658,9 @@ torch::Tensor TxModelImpl::forward(const torch::Tensor &x) {
     if (!x.device().is_cpu()) torch::cuda::synchronize(x.device().index());
     b = realtime();
     model_stats->time_conv_stack += b-a;
-    
+
+    if (!fq_cfg().calib_dir.empty()) fq_calib_dump_input(h);
+
     a = realtime();
     h = tx_encoder(h);
     if (!x.device().is_cpu()) torch::cuda::synchronize(x.device().index());
