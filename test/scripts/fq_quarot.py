@@ -46,6 +46,15 @@ x W^T changes as little as possible on the calibration data. The Hessian of the 
 (x A)^T (x A) = A^T (x^T x) A = A^T H A, with H = x^T x of the layer's calibration input (below).
 With H = I there is nothing to spread the error along and GPTQ is exactly RTN (check 3).
 
+MR-GPTQ (Egiazarian et al. 2025), --mrgptq
+------------------------------------------
+GPTQ as above, with two changes from the reference implementation (IST-DASLab/FP-Quant) for mxfp4:
+  scales       4/3 times the OCP scale, so a block's max lands in [3, 6) fp4 units and is never clipped; for the
+               activations too: fq.env sets FQ_FORMAT=mxfp4_43
+  act order    the columns are quantised in descending order of the Hessian diagonal, with the scales fixed
+               beforehand in the original column order ("static activation reordering")
+Same rotation as above (the reference uses the plain Hadamard, without random signs). No --smooth.
+
 Calibration, block by block (as the GPTQ reference)
 ---------------------------------------------------
 The calibration statistics (H, and the absmax for SmoothQuant) of each layer are taken from the inputs it gets in
@@ -72,9 +81,12 @@ Checks (stops with CHECK FAILED if one fails)
      slorado runs the saved model with fq.env on one chunk and dumps every block's input and output
      (FQ_TXDUMP=<out>/check_model); each quantised block here, on slorado's input of that block, must give
      slorado's output (CHECK_MODEL_*). Run from the slorado directory.
+  6. with --mrgptq: each layer against the reference's Quantizer and GPTQ (FP-Quant, local clone): same scales,
+     same RTN, and the same GPTQ weights, bit for bit, when the reference is given our inverse Hessian (it inverts
+     in fp32, we in fp64); with its own inverse the agreement and output error are printed
 
 usage: fq_quarot.py <out dir> [--layers qkv_proj,up_proj,down_proj] [--smooth before|after] [--alpha 0.5]
-                    [--gptq] [--check <reads.blow5>] [--check-model]
+                    [--gptq | --mrgptq] [--check <reads.blow5>] [--check-model]
 """
 import argparse
 import filecmp
@@ -93,6 +105,7 @@ from tx_model import (BATCH, DEPTH, DEV, MODEL, TEST_READS, TOKENS, block_weight
 # (gptq_calib_230339/make_calib_rot32.sh).
 CALIB_INPUT = '/data/bonwon/dev/gptq_calib_230339/calib_rot32/tx_input.f16'
 SEED = 0
+FPQUANT = '/data/bonwon/dev/FP-Quant'  # MR-GPTQ reference implementation, IST-DASLab/FP-Quant at d2e3092
 WEIGHT_FILE = {  # layer type -> (weight file in the model dir, input dim)
     'qkv_proj': ('transformer_encoder.{i}.self_attn.Wqkv.weight.tensor', 512),
     'up_proj': ('transformer_encoder.{i}.ff.fc1.weight.tensor', 512),
@@ -167,10 +180,13 @@ def input_transform(W, rotation, smooth, alpha, stats):
 #                  (_quantize_elemwise_core; fp4 emax / max 6.0: formats.py#L61, _get_format_params)
 # One difference: microxcaling rounds ties away from zero by default, torch.round (and slorado) to even.
 
-def mxfp4_scales(W):
-    """One scale per row and block of 32 columns: [rows, cols / 32]. 2 is the largest fp4 exponent (6 = 1.5 * 2^2)."""
+def mxfp4_scales(W, four_thirds=False):
+    """One scale per row and block of 32 columns: [rows, cols / 32]. 2 is the largest fp4 exponent (6 = 1.5 * 2^2):
+    the block max lands in [4, 8) fp4 units and above 6 saturates. four_thirds (MR-GPTQ): 4/3 times that, so the
+    block max lands in [3, 6) and nothing saturates (the 4/3 is a per-tensor constant, applied after the matmul)."""
     amax = W.abs().view(W.shape[0], -1, 32).amax(-1)
-    return torch.exp2((torch.floor(torch.log2(amax)) - 2).clamp(-127, 127))
+    scales = torch.exp2((torch.floor(torch.log2(amax)) - 2).clamp(-127, 127))
+    return scales * (4 / 3) if four_thirds else scales
 
 
 def mxfp4_quantise(x, scales):
@@ -187,11 +203,11 @@ def per_value(scales):
     return scales.repeat_interleave(32, 1)
 
 
-def fake_quant_activation(x, act_transform):
+def fake_quant_activation(x, act_transform, four_thirds):
     """What slorado does to a quantised layer's input x [.., dim] (fp16; fq() in TxModel.cpp): x A in fp32,
-    mxfp4 with one scale per token and 32 channels, back to fp16."""
+    mxfp4 with one scale per token and 32 channels (four_thirds: FQ_FORMAT=mxfp4_43), back to fp16."""
     xa = apply_transform(x.float(), act_transform).reshape(-1, x.shape[-1])
-    return mxfp4_quantise(xa, per_value(mxfp4_scales(xa))).reshape(x.shape).half()
+    return mxfp4_quantise(xa, per_value(mxfp4_scales(xa, four_thirds))).reshape(x.shape).half()
 
 
 # --- GPTQ -------------------------------------------------------------------------------------------------
@@ -199,23 +215,32 @@ def fake_quant_activation(x, act_transform):
 #   https://github.com/IST-DASLab/gptq/blob/2d65066eeb06a5c9ff5184d8cebdf33662c67faf/gptq.py#L60-L162
 # Same steps and defaults (blocksize 128, percdamp 0.01; dead columns L77-79, damping L98-100, Cholesky L101-104,
 # blocked loop L106-143). Differences: the mxfp4 scales are fixed from the whole weight before the loop (as the
-# reference's static_groups, one group per 32 columns of each row) instead of its integer grid, and no actorder.
+# reference's static_groups, one group per 32 columns of each row) instead of its integer grid.
+# act_order (MR-GPTQ's "static activation reordering"): the columns are quantised in descending order of the
+# Hessian diagonal, with the scales still those of their original 32-column blocks (fixed before reordering).
+
+def gptq_hinv(H):
+    """Upper Cholesky factor of the damped H^-1 (fp32): row j holds how column j's error is spread onto
+    columns j+1 .. H is the fp64 Hessian, already reordered."""
+    H = H + GPTQ_DAMP * torch.mean(torch.diag(H)) * torch.eye(H.shape[0], dtype=H.dtype, device=H.device)
+    return torch.linalg.cholesky(torch.cholesky_inverse(torch.linalg.cholesky(H)), upper=True).float()
+
 
 @torch.no_grad()
-def gptq(W, H):
-    """GPTQ-quantised copy of W [rows, cols] (fp32), with the Hessian H [cols, cols] (fp64) of the layer input."""
+def gptq(W, H, scales, act_order=False):
+    """GPTQ-quantised copy of W [rows, cols] (fp32), with the Hessian H [cols, cols] (fp64) of the layer input and
+    the mxfp4 scale of each value [rows, cols] (fixed beforehand, from the unquantised W)."""
     W, H = W.clone(), H.clone()
-    scales = per_value(mxfp4_scales(W))  # fixed from the unquantised weight
-
     dead = torch.diag(H) == 0  # input channels that are always 0: their weights do not matter
     H[dead, dead] = 1
     W[:, dead] = 0
-    H += GPTQ_DAMP * torch.mean(torch.diag(H)) * torch.eye(H.shape[0], dtype=H.dtype, device=H.device)
-    # upper Cholesky factor of H^-1: row j holds how column j's error is spread onto columns j+1 ..
-    Hinv = torch.linalg.cholesky(torch.cholesky_inverse(torch.linalg.cholesky(H)), upper=True).float()
+
+    cols = W.shape[1]
+    order = torch.argsort(torch.diag(H), descending=True) if act_order else torch.arange(cols, device=W.device)
+    W, H, scales = W[:, order], H[order][:, order], scales[:, order]  # quantised left to right
+    Hinv = gptq_hinv(H)
 
     Q = torch.zeros_like(W)
-    cols = W.shape[1]
     for b0 in range(0, cols, GPTQ_BLOCK):
         b1 = min(b0 + GPTQ_BLOCK, cols)
         Wb, Hb = W[:, b0:b1].clone(), Hinv[b0:b1, b0:b1]
@@ -227,7 +252,80 @@ def gptq(W, H):
             Wb[:, j:] -= err @ Hb[j:j + 1, j:]  # spread its error onto the rest of the block
             Err[:, j:j + 1] = err
         W[:, b1:] -= Err @ Hinv[b0:b1, b1:]  # and the block's errors onto the columns after the block
-    return Q
+    return Q[:, torch.argsort(order)]  # back to the original column order
+
+
+# --- MR-GPTQ reference --------------------------------------------------------------------------------------
+# MR-GPTQ (Egiazarian et al. 2025, "Bridging the Gap Between Promise and Performance for Microscaling FP4
+# Quantization", arXiv 2509.23202), reference implementation IST-DASLab/FP-Quant, commit d2e3092:
+#   Quantizer (mxfp, e8m0 scales with 4/3):  https://github.com/IST-DASLab/FP-Quant/blob/d2e3092f968262c4de5fb050e1aef568a280dadd/src/quantization/quantizer.py
+#   GPTQ (with quantization_order=activation): https://github.com/IST-DASLab/FP-Quant/blob/d2e3092f968262c4de5fb050e1aef568a280dadd/src/quantization/gptq.py
+#   block Hadamard:                           https://github.com/IST-DASLab/FP-Quant/blob/d2e3092f968262c4de5fb050e1aef568a280dadd/src/transforms/transforms.py#L67
+
+def reference_mrgptq():
+    """FP-Quant's Quantizer and GPTQ classes, imported from a local clone. Its gptq.py also imports transformers
+    and fast_hadamard_transform for model loading, which is not used here: empty stand-in modules replace them."""
+    import types
+
+    class Stub(types.ModuleType):  # any attribute, call or subscript is another stub
+        __path__ = []
+        def __getattr__(self, name): return Stub(name)
+        def __call__(self, *args, **kwargs): return self
+        def __getitem__(self, key): return self
+
+    class StubFinder:  # import transformers.<anything> and fast_hadamard_transform as stubs
+        @staticmethod
+        def find_spec(name, path=None, target=None):
+            if name.split('.')[0] in ('transformers', 'fast_hadamard_transform'):
+                import importlib.machinery
+                return importlib.machinery.ModuleSpec(name, StubFinder)
+        @staticmethod
+        def create_module(spec): return Stub(spec.name)
+        @staticmethod
+        def exec_module(module): pass
+
+    if FPQUANT not in sys.path:
+        sys.meta_path.insert(0, StubFinder)
+        sys.path.insert(0, FPQUANT)
+    from src.quantization.gptq import GPTQ
+    from src.quantization.quantizer import Quantizer
+    return Quantizer, GPTQ
+
+
+@torch.no_grad()
+def check_against_reference(name, Wt, H, Q):
+    """check 6: our MR-GPTQ result Q for the transformed weight Wt [rows, cols] and Hessian H (fp64) against the
+    reference's. Bit-exact when the reference is given our inverse Hessian (the only step done in different
+    precision: the reference inverts in fp32, we in fp64); with its own fp32 inverse it is printed for comparison."""
+    Quantizer, GPTQ = reference_mrgptq()
+    quantizer = Quantizer(bits=4, format='mxfp', granularity='group', group_size=32, observer='minmax',
+                          scale_precision='e8m0')
+    scales = mxfp4_scales(Wt, four_thirds=True)
+    ref_scales, zeros = quantizer.get_quantization_params(Wt)
+    if not torch.equal(ref_scales, scales):
+        fail(f'{name}: mxfp4 scales differ from the reference')
+    if not torch.equal(quantizer(Wt, ref_scales, zeros), mxfp4_quantise(Wt, per_value(scales))):
+        fail(f'{name}: RTN differs from the reference')
+
+    def run(H_ref, our_hinv):
+        layer = torch.nn.Linear(Wt.shape[1], Wt.shape[0], bias=False, device=DEV)
+        layer.weight.data = Wt.clone()
+        handle = GPTQ(layer, quantizer, quantization_order='activation', rel_damp=GPTQ_DAMP, block_size=GPTQ_BLOCK)
+        handle.H = H_ref.clone()
+        if our_hinv:
+            handle._get_hessian_inverse = lambda: gptq_hinv(handle.H)  # handle.H is reordered by then
+        return handle.quantize()[0]
+
+    if not torch.equal(run(H, our_hinv=True), Q):
+        fail(f'{name}: MR-GPTQ differs from the reference (with our inverse Hessian)')
+    ref = run(H.float(), our_hinv=False)
+
+    def output_error(q):  # relative error of x W^T on the calibration data
+        d = (q - Wt).double()
+        return ((d @ H * d).sum() / ((Wt.double() @ H) * Wt.double()).sum()).item()
+    same = (ref == Q).float().mean().item()
+    print(f'{name:15s} reference ok; with its fp32 inverse: {same:.2%} of weights equal, '
+          f'output error {output_error(ref):.3e} vs ours {output_error(Q):.3e}', flush=True)
 
 
 class Stats:
@@ -245,13 +343,14 @@ class Stats:
                                       apply_transform(x, self.rotation).abs().amax(0))
 
 
-def quantised_linear(W, quantised):
+def quantised_linear(W, quantised, four_thirds):
     """The linear(t, x) of a block (run_block) with unquantised weights W and quantised layers
-    {layer type: (act_transform, quantised fp16 weight)}: as slorado runs the saved model with fq.env."""
+    {layer type: (act_transform, quantised fp16 weight)}: as slorado runs the saved model with fq.env
+    (four_thirds: FQ_FORMAT=mxfp4_43)."""
     def linear(t, x):
         if t in quantised:
             act_transform, Qh = quantised[t]
-            return fake_quant_activation(x, act_transform) @ Qh.T
+            return fake_quant_activation(x, act_transform, four_thirds) @ Qh.T
         return x @ W[t].T
     return linear
 
@@ -285,11 +384,15 @@ def main():
     ap.add_argument('--smooth', choices=['before', 'after'], help='SmoothQuant before or after the rotation')
     ap.add_argument('--alpha', type=float, default=0.5, help='SmoothQuant migration strength')
     ap.add_argument('--gptq', action='store_true', help='GPTQ (default RTN)')
+    ap.add_argument('--mrgptq', action='store_true', help='MR-GPTQ: GPTQ with act order, and 4/3 scales')
     ap.add_argument('--check', metavar='READS', help='end-to-end check in slorado on these reads (small blow5)')
     ap.add_argument('--check-model', action='store_true', help='check the transformer copy here against slorado')
     a = ap.parse_args()
     out = os.path.abspath(a.out)
     types = a.layers.split(',')
+    if a.mrgptq and a.smooth:
+        sys.exit('--mrgptq is without --smooth')
+    a.gptq = a.gptq or a.mrgptq
 
     # 1. make rotations for activations, one per input dim size
     # only saved for slorado for fake quant now
@@ -336,13 +439,18 @@ def main():
                 weight_transforms[name] = weight_transform
 
             Wt = apply_transform(Wf, weight_transform)  # transform the weight's input dim (fp32, as slorado would)
-            scales = per_value(mxfp4_scales(Wt))  # from the transformed weight, one per row and 32 columns
+            # from the transformed weight, one per row and 32 columns
+            scales = per_value(mxfp4_scales(Wt, four_thirds=a.mrgptq))
             rtn = mxfp4_quantise(Wt, scales)
             if a.gptq:
                 act_f64 = torch.block_diag(*act_transform.double())  # the full dim x dim A
-                Q = gptq(Wt, act_f64.T @ stats[t].H @ act_f64)  # Hessian of the transformed input x A
-                if not torch.equal(gptq(Wt, torch.eye(dim, device=DEV, dtype=torch.float64)), rtn):
+                H = act_f64.T @ stats[t].H @ act_f64  # Hessian of the transformed input x A
+                Q = gptq(Wt, H, scales, act_order=a.mrgptq)
+                eye = torch.eye(dim, device=DEV, dtype=torch.float64)
+                if not torch.equal(gptq(Wt, eye, scales, act_order=a.mrgptq), rtn):
                     fail(f'{name}: GPTQ with H = I is not RTN')  # check 3
+                if a.mrgptq:
+                    check_against_reference(name, Wt, H, Q)  # check 6
             else:
                 Q = rtn
 
@@ -355,22 +463,24 @@ def main():
             if rel > 1e-4:
                 fail(f'{name}: the transform changes the output (relative error {rel:.1e})')
 
-            Qh = Q.half()  # check 2: the saved weights are on the mxfp4 grid
-            if not torch.equal(mxfp4_quantise(Qh.float(), scales), Qh.float()):
+            # check 2: the saved weights are on the mxfp4 grid (to fp16 precision: with 4/3 scales the grid values
+            # need more mantissa bits than fp16 has, as slorado's fp16 activations do too)
+            Qh = Q.half()
+            if not torch.equal(mxfp4_quantise(Qh.float(), scales).half(), Qh):
                 fail(f'{name}: saved fp16 weights are off the mxfp4 grid')
 
             new_weights[wfile], rtn_weights[wfile] = Qh, rtn.half()
             quantised[t] = (act_transform.float(), Qh)
 
         # 2c. X_{i+1}: block i quantised, as slorado runs the saved model with fq.env
-        run_all(X, W, quantised_linear(W, quantised))
+        run_all(X, W, quantised_linear(W, quantised, a.mrgptq))
         quantised_blocks.append(quantised)
         print(f'tx{i} ok', flush=True)
     del X
 
     # 3. the model copy and the slorado settings to run it
     save_model(f'{out}/model', new_weights)
-    env = {'FQ_FORMAT': 'mxfp4', 'FQ_LAYERS': ','.join(f'tx*.{t}' for t in types), 'FQ_TARGET': 'a',
+    env = {'FQ_FORMAT': 'mxfp4_43' if a.mrgptq else 'mxfp4', 'FQ_LAYERS': ','.join(f'tx*.{t}' for t in types), 'FQ_TARGET': 'a',
            'FQ_ROT': f'{out}/rot', 'FQ_ROT_W': '0'}
     with open(f'{out}/fq.env', 'w') as f:
         f.writelines(f'{key}={val}\n' for key, val in env.items())
@@ -398,7 +508,7 @@ def main():
         blocks = load_blocks(f'{c}/tx_blocks.f16')
         for i in range(DEPTH):
             W = block_weights(i)
-            out_i = run_block(blocks[i], W, quantised_linear(W, quantised_blocks[i]))
+            out_i = run_block(blocks[i], W, quantised_linear(W, quantised_blocks[i], a.mrgptq))
             identical, max_diff = compare_output(f'tx{i} quantised', out_i, blocks[i + 1], CHECK_MODEL_RTOL,
                                                  CHECK_MODEL_ATOL, CHECK_MODEL_IDENTICAL)
             print(f'tx{i} quantised: {identical:.2%} identical, max difference {max_diff:.1e}')

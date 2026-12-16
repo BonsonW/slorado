@@ -32,7 +32,7 @@ using Slice = torch::indexing::Slice;
 // out_proj, the linear upsample and the CRF layer are never quantised. Scales (fake_quant.h): fp8 one per row
 // (per token for activations, per output channel for weights), MX one per block of 32 along the reduction dim.
 // Settings, env vars read once:
-//   FQ_FORMAT  none (default) | fp8_e4m3 | fp8_e5m2 | mxfp8_e4m3 | mxfp8_e5m2 | mxfp4
+//   FQ_FORMAT  none (default) | fp8_e4m3 | fp8_e5m2 | mxfp8_e4m3 | mxfp8_e5m2 | mxfp4 | mxfp4_43
 //   FQ_LAYERS  comma-separated glob patterns for the layer names (default "*"), e.g. "tx*.up_proj,tx*.down_proj"
 //   FQ_TARGET  wa (default) | w | a: quantise weights and/or activations
 //   FQ_ROT     <dir>: input transform before fake quant (see fq_matrix). For every selected layer the input x is
@@ -74,7 +74,7 @@ static const fq_cfg_t &fq_cfg() {
         if (const char *v = getenv("FQ_CALIB")) c.calib_dir = v;
         if (const char *v = getenv("FQ_TXDUMP")) c.txdump_dir = v;
 
-        const std::vector<std::string> formats = {"none", "fp8_e4m3", "fp8_e5m2", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4"};
+        const std::vector<std::string> formats = {"none", "fp8_e4m3", "fp8_e5m2", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4", "mxfp4_43"};
         if (std::find(formats.begin(), formats.end(), c.format) == formats.end()) {
             ERROR("unknown FQ_FORMAT '%s'", c.format.c_str());
             exit(EXIT_FAILURE);

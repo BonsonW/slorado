@@ -5,6 +5,9 @@
 //   fp8_e4m3, fp8_e5m2      one scale per row: row absmax / format max (448 or 57344)
 //   mxfp8_e4m3, mxfp8_e5m2, mxfp4
 //                           OCP MX v1.0: one shared power-of-two scale per block of 32 along the row
+//   mxfp4_43                mxfp4 with 4/3 times that scale (MR-GPTQ, IST-DASLab/FP-Quant commit d2e3092,
+//                           src/quantization/quantizer.py): the block max lands in [3, 6) and is never clipped; in
+//                           hardware the 4/3 is a per-tensor constant applied after the matmul
 //
 // The reference libraries are Python-only, so this is a libtorch port of the same arithmetic. It was compared
 // against them (commit 7318b1d, "fake quant compared against tensorcast and microsoft microscaling"; the
@@ -38,7 +41,7 @@ static at::Tensor round_minifloat(const at::Tensor &x, int emin, int mbits, floa
     return at::round(x / step).mul_(step).clamp_(-max, max);
 }
 
-// format: fp8_e4m3 | fp8_e5m2 | mxfp8_e4m3 | mxfp8_e5m2 | mxfp4
+// format: fp8_e4m3 | fp8_e5m2 | mxfp8_e4m3 | mxfp8_e5m2 | mxfp4 | mxfp4_43
 static at::Tensor fake_quant(const at::Tensor &x, const std::string &format) {
     const int64_t K = x.size(-1);
     const auto rows = x.reshape({-1, K}).to(at::kFloat);
@@ -58,7 +61,7 @@ static at::Tensor fake_quant(const at::Tensor &x, const std::string &format) {
         auto v = blocks / scale;
         if (format == "mxfp8_e4m3")      v = v.clamp_(-448, 448).to(at::kFloat8_e4m3fn).to(at::kFloat);
         else if (format == "mxfp8_e5m2") v = v.clamp_(-57344, 57344).to(at::kFloat8_e5m2).to(at::kFloat);
-        else                             v = round_minifloat(v, 0, 1, 6.f);  // mxfp4 (e2m1)
+        else                             v = round_minifloat(v, 0, 1, 6.f);  // mxfp4, mxfp4_43 (e2m1)
         y = v.mul_(scale).view({-1, K});
     }
     return y.reshape(x.sizes()).to(x.dtype());
