@@ -58,6 +58,7 @@ static at::Tensor fake_quant(const at::Tensor &x, const std::string &format) {
         auto blocks = rows.view({-1, K / 32, 32});
         auto amax = std::get<0>(blocks.abs().max(-1, true));
         auto scale = at::exp2(at::floor(at::log2(amax)).sub_(emax).clamp_(-127, 127));
+        if (format == "mxfp4_43") scale.mul_(4.f / 3.f);
         auto v = blocks / scale;
         if (format == "mxfp8_e4m3")      v = v.clamp_(-448, 448).to(at::kFloat8_e4m3fn).to(at::kFloat);
         else if (format == "mxfp8_e5m2") v = v.clamp_(-57344, 57344).to(at::kFloat8_e5m2).to(at::kFloat);
